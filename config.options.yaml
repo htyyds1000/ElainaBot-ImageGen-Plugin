@@ -21,11 +21,4 @@ config.yaml:
     options:
       - {label: 需要空格（画 一只猫）, value: true}
       - {label: 不需要空格（画一只猫）, value: false}
-  reply_with_image:
-    label: 额外发送图片
-    help: 开启后除图片链接外，再把图片本身发到会话里。
-    default: false
-    options:
-      - {label: 只回链接, value: false}
-      - {label: 还发图片, value: true}
   model: [gpt-image-2]

@@ -8,6 +8,7 @@
 
 import asyncio
 import base64
+import json
 import shutil
 import sys
 import tempfile
@@ -85,13 +86,22 @@ def direct_event(msg_id, content, user='U1'):
     )
 
 
-async def send(plugins, sender, event):
-    """走一遍 before_event 管道再分发，和真实事件链路一致。"""
+async def send(plugins, sender, event, *, replies=None):
+    """走一遍 before_event 管道再分发，和真实事件链路一致。
+
+    sender.reply 默认返回成功响应 {'id': ...}；需要模拟某次发送失败时传 replies=[...]。
+    """
     sender.reset_mock()
+    sender.reply.side_effect = list(replies) if replies is not None else None
+    sender.reply.return_value = {'id': 'msg-ok'}
     prepared = await get_hook_manager().pipeline('before_event', event)
     assert prepared is not None, 'before_event 钩子拦截了事件'
     await plugins.dispatch(prepared, sender, wait_handlers=True)
     return [call.args[1] if len(call.args) > 1 else call.kwargs.get('content', '') for call in sender.reply.await_args_list]
+
+
+def joined(replies):
+    return '\n'.join(replies)
 
 
 def call_kwargs(sender, index=0):
@@ -114,8 +124,9 @@ def write_plugin_config(root, api_base, **overrides):
         'max_concurrent': 3,
         'user_cooldown': 0,
         'deny_notice': True,
-        'reply_with_image': False,
         'max_prompt_length': 1000,
+        'backend_name': 'gpt2',
+        'estimate_seconds': 45,
     }
     data.update(overrides)
     path = root / 'plugins' / 'image_gen' / 'data' / 'config.yaml'
@@ -151,25 +162,37 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m4', '发放token  <@!U2> 100', user='ADMIN1', mentions=mention))
     assert replies and '发放 100 token' in replies[0], replies
 
-    # 5. 生图成功：扣 20 token
+    # 5. 生图成功：先回「正在出图」，再用 Markdown 图片发结果
     SERVER_STATE['mode'] = 'ok'
     replies = await send(plugins, sender, group_event('m5', '画 一只戴着围巾的橘猫'))
-    assert replies and 'https://img.example.com/cat.png' in replies[0], replies
-    assert '剩余 80 token' in replies[0], replies
+    assert len(replies) == 2, replies
+    progress = replies[0]
+    assert '🎨 正在出图' in progress, progress
+    assert '后端 gpt2' in progress and '9 字提示词' in progress, progress
+    assert '预计花费时间45秒' in progress, progress
+    result = replies[1]
+    assert '![img #1024px #1024px](https://img.example.com/cat.png)' in result, result
+    assert '剩余 80 token' in result, result
+    image_kwargs = call_kwargs(sender, 1)
+    assert image_kwargs.get('msg_type') == 2, image_kwargs
+    assert image_kwargs.get('force_verify_image_resource') is True, image_kwargs
     assert SERVER_STATE['prompts'][-1] == '一只戴着围巾的橘猫', SERVER_STATE['prompts']
 
     # 6. 接口报错：退还 token
     SERVER_STATE['mode'] = 'error'
     replies = await send(plugins, sender, group_event('m6', '画 一只狗'))
-    assert replies and '生图失败' in replies[0] and '已退还 20 token' in replies[0], replies
-    assert '当前余额 80' in replies[0], replies
+    text = joined(replies)
+    assert '正在出图' in replies[0], replies
+    assert '生图失败' in text and '已退还 20 token' in text, replies
+    assert '当前余额 80' in text, replies
 
     # 7. 接口超时：退还 token（把超时设为 2 秒，接口要睡 5 秒）
     write_plugin_config(root, api_base, timeout=2)
     SERVER_STATE['mode'] = 'timeout'
     replies = await send(plugins, sender, group_event('m7', '画 一只鸟'))
-    assert replies and '生图超时' in replies[0] and '已退还 20 token' in replies[0], replies
-    assert '当前余额 80' in replies[0], replies
+    text = joined(replies)
+    assert '生图超时' in text and '已退还 20 token' in text, replies
+    assert '当前余额 80' in text, replies
 
     # 8. 不足空格不触发（require_space=true）
     write_plugin_config(root, api_base)
@@ -191,7 +214,8 @@ async def check(root, api_base):
     write_plugin_config(root, api_base, response_format='b64_json')
     SERVER_STATE['mode'] = 'b64'
     replies = await send(plugins, sender, group_event('m11', '画 一张白纸'))
-    assert replies and ('生图失败' in replies[0] or 'https://' in replies[0]), replies
+    text = joined(replies)
+    assert '生图失败' in text or 'https://' in text, replies
     replies = await send(plugins, sender, direct_event('m12', '我的token'))
     assert '余额：**80**' in replies[0], replies  # 失败已退还，成功则仍是 80（b64 无图床时按失败处理）
 
@@ -204,7 +228,7 @@ async def check(root, api_base):
     write_plugin_config(root, api_base, user_whitelist=['U1'])
     SERVER_STATE['mode'] = 'ok'
     replies = await send(plugins, sender, group_event('m14', '画 一只猫', user='U1'))
-    assert replies and 'https://img.example.com/cat.png' in replies[0], replies
+    assert '![img #1024px #1024px](https://img.example.com/cat.png)' in joined(replies), replies
     replies = await send(plugins, sender, direct_event('m15', '画 一只猫', user='U_OTHER'))
     assert replies and '白名单' in replies[0], replies
     # deny_notice=false 时静默拒绝
@@ -238,7 +262,24 @@ async def check(root, api_base):
 
     # 17. openid 带 - _ 时残留 <@!xxx>，before_event 钩子清洗后仍能命中指令
     replies = await send(plugins, sender, group_event('m32', '<@!BOT-a_b> 画 一只猫', user='U1'))
-    assert replies and 'https://img.example.com/cat.png' in replies[0], replies
+    assert '![img #1024px #1024px](https://img.example.com/cat.png)' in joined(replies), replies
+
+    # 17b. Markdown 图片发送失败时，自动退回链接文本
+    replies = await send(
+        plugins, sender, group_event('m32b', '画 一只猫', user='U1'),
+        replies=[{'id': 'p'}, {'code': 40034, 'message': 'markdown image verify failed'}, {'id': 'f'}],
+    )
+    assert len(replies) == 3, replies
+    assert '![img #1024px #1024px]' in replies[1], replies
+    assert '🖼 https://img.example.com/cat.png' in replies[2], replies
+    assert '消耗 20 token' in replies[2], replies
+
+    # 17c. 纯文本模式下直接发链接（不使用 Markdown 图片）
+    cfg.set_bot_setting('demo', 'message.use_markdown', False)
+    replies = await send(plugins, sender, group_event('m32c', '画 一只猫', user='U1'))
+    assert '🖼 https://img.example.com/cat.png' in joined(replies), replies
+    assert '![img' not in joined(replies), replies
+    cfg.set_bot_setting('demo', 'message.use_markdown', True)
 
     # 18. mentions 缺少 member_openid 时由钩子补齐，@ 发放依然生效
     write_plugin_config(root, api_base)
@@ -259,7 +300,32 @@ async def check(root, api_base):
     assert call_kwargs(sender).get('msg_type') == 0, call_kwargs(sender)
     cfg.set_bot_setting('demo', 'message.use_markdown', True)
 
-    # 20. 帮助与裸 token 查询
+    # 20. 后台能看到所有生成过的图片（data/gallery.json）
+    gallery_file = root / 'plugins' / 'image_gen' / 'data' / 'gallery.json'
+    assert gallery_file.is_file(), '没有写入生图记录'
+    records = json.loads(gallery_file.read_text(encoding='utf-8'))['records']
+    assert records, '生图记录为空'
+    assert records[0]['url'] == 'https://img.example.com/cat.png', records[0]
+    assert records[0]['size'] == '1024x1024', records[0]
+    assert any(item['prompt'] == '一只戴着围巾的橘猫' for item in records), records
+    assert all(item['ts'] and item['user_key'] for item in records), records
+
+    # 21. 面板：两个页面都注册、HTML 可读，生图记录接口能查到数据
+    from core.plugin.web_pages import get_page_html, get_pages
+
+    keys = {page['key'] for page in get_pages()}
+    assert {'image-gen-tokens', 'image-gen-gallery'} <= keys, keys
+    token_html = get_page_html('image-gen-tokens') or ''
+    gallery_html = get_page_html('image-gen-gallery') or ''
+    assert '生图 token' in token_html, token_html[:80]
+    assert '生图记录' in gallery_html, gallery_html[:80]
+    assert '/api/ext/image_gen/images' in gallery_html, '记录页没请求图片接口'
+    import plugins.image_gen.gallery as gallery_module
+
+    total, found = await gallery_module.search(limit=10, keyword='橘猫')
+    assert total >= 1 and found[0]['url'], (total, found)
+
+    # 22. 帮助与裸 token 查询
     replies = await send(plugins, sender, group_event('m21', '画帮助'))
     assert replies and 'AI 生图' in replies[0], replies
     replies = await send(plugins, sender, group_event('m22', '生图帮助'))

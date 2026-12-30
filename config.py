@@ -22,8 +22,9 @@ DEFAULTS = {
     'max_concurrent': 3,
     'user_cooldown': 10,
     'deny_notice': True,
-    'reply_with_image': False,
     'max_prompt_length': 1000,
+    'backend_name': 'gpt2',
+    'estimate_seconds': 45,
 }
 
 COMMENTS = {
@@ -41,8 +42,9 @@ COMMENTS = {
     'max_concurrent': '同时进行的生图数量上限',
     'user_cooldown': '同一用户两次生图的最短间隔秒数，0 表示关闭',
     'deny_notice': '被白名单拦截时是否回复一句提示',
-    'reply_with_image': 'true 时除链接外再把图片直接发出来',
     'max_prompt_length': '描述词最大长度',
+    'backend_name': '「正在出图」提示里显示的后端名，留空则用 model',
+    'estimate_seconds': '「正在出图」提示里显示的预计耗时（秒），仅用于提示',
 }
 
 
@@ -118,6 +120,7 @@ def current():
         'max_concurrent': max(1, _as_int(pick('max_concurrent'), DEFAULTS['max_concurrent'])),
         'user_cooldown': max(0, _as_int(pick('user_cooldown'), DEFAULTS['user_cooldown'])),
         'deny_notice': _as_bool(pick('deny_notice'), DEFAULTS['deny_notice']),
-        'reply_with_image': _as_bool(pick('reply_with_image'), DEFAULTS['reply_with_image']),
         'max_prompt_length': max(1, _as_int(pick('max_prompt_length'), DEFAULTS['max_prompt_length'])),
+        'backend_name': _text(pick('backend_name'), DEFAULTS['backend_name']),
+        'estimate_seconds': max(0, _as_int(pick('estimate_seconds'), DEFAULTS['estimate_seconds'])),
     }

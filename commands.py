@@ -9,7 +9,7 @@ from core.plugin.context import ctx
 from core.plugin.decorators import handler
 
 try:
-    from . import api, config, perms, reply, tokens
+    from . import api, config, gallery, perms, reply, tokens
 except ImportError as exc:  # 半截解压/拷贝时，缺文件会报成「cannot import name 'config'」
     raise RuntimeError(
         '插件文件不完整或加载方式不对（缺少 api.py / config.py 等文件）。'
@@ -193,6 +193,13 @@ async def draw(event, match):
         )
         return
 
+    backend = settings['backend_name'] or settings['model']
+    estimate = settings['estimate_seconds']
+    await reply.send(
+        event,
+        f'🎨 正在出图…（后端 {backend}，{len(prompt)} 字提示词）预计花费时间{estimate}秒。',
+    )
+
     image_url = ''
     error_message = ''
     semaphore = _get_semaphore(settings['max_concurrent'])
@@ -220,17 +227,26 @@ async def draw(event, match):
         return
 
     _touch_cooldown(aliases[0])
-    buttons = reply.quick_buttons(['我的token', '画帮助'])
-    await reply.send(
-        event,
-        f'✅ 生图完成\n🖼 {image_url}\n💰 消耗 {cost} token，剩余 {balance} token',
-        buttons=buttons,
-    )
-    if settings['reply_with_image']:
-        try:
-            await event.reply_image(image_url, '生成结果')
-        except Exception as error:
-            ctx.log.warning(f'追加发送图片失败: {error}')
+    summary = f'✅ 生图完成，消耗 {cost} token，剩余 {balance} token'
+    sent = await reply.send_image(event, image_url, size_text=settings['size'], caption=summary)
+    if not sent:
+        # 纯文本模式、图片转存校验不通过或发送报错时，退回链接文本
+        buttons = reply.quick_buttons(['我的token', '画帮助'])
+        await reply.send(event, f'{summary}\n🖼 {image_url}', buttons=buttons)
+
+    try:
+        await gallery.add(
+            url=image_url,
+            prompt=prompt,
+            size=settings['size'],
+            cost=cost,
+            user=name,
+            user_key=aliases[0],
+            group_id=_clean(getattr(event, 'group_id', '')),
+            appid=appid,
+        )
+    except Exception as error:
+        ctx.log.warning(f'写入生图记录失败: {error}')
 
 
 # ==================== token 查询 ====================

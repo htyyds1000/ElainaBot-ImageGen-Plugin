@@ -5,14 +5,17 @@
 
 ```text
 画 一只戴着围巾的橘猫，水彩风格
-→ ✅ 生图完成
-  🖼 https://.../xxx.png
-  💰 消耗 20 token，剩余 80 token
+→ 🎨 正在出图…（后端 gpt2，15 字提示词）预计花费时间45秒。
+→ ✅ 生图完成，消耗 20 token，剩余 80 token
+  ![img #1024px #1024px](https://.../xxx.png)
 ```
 
 ## 特性
 
-- **指令简单**：`画` + 描述词，直接返回图片链接。
+- **指令简单**：`画` + 描述词。先回一条「正在出图」进度，再按 Markdown 图片发结果
+  （`![img #1024px #1024px](链接)`，尺寸取自 `size`）。
+- **发图失败自动兜底**：纯文本模式、图片转存校验不通过或发送报错时，自动退回图片链接文本。
+- **后台看所有图**：Web 面板「生图记录」页列出全部生成过的图片（提示词 / 用户 / 时间 / 尺寸 / 花费）。
 - **4 分钟超时**：接口默认 240 秒超时（`timeout` 可调，上限 240），超时自动退还 token。
 - **独立 token 系统**：每张图固定 20 token（`cost_per_image` 可调）。生图前预扣，
   接口报错 / 超时 / 没返回链接都会**自动退还**，每笔进出都写流水。
@@ -20,7 +23,7 @@
 - **两层白名单**：群白名单、用户白名单，留空表示不限制。
 - **双入口**：聊天指令 + Web 面板「生图 token」页（列表、发放 / 扣除 / 设置、流水）。
 - **跟随机器人消息样式**：默认 Markdown 下发可点击蓝字指令、群聊 @ 触发者、常用指令带快捷按钮；
-  `message.use_markdown: false` 时自动降级成纯文本 `@昵称`。
+  `message.use_markdown: false` 时自动降级成纯文本 `@昵称` + 图片链接。
 - **OpenAI 兼容接口**：`/v1/images/generations`，填 `api_base` / `api_key` / `model` 即可换服务商；
   返回 `url` 直接回链接，返回 `b64_json` 时自动走图床模块转成链接。
 
@@ -43,9 +46,9 @@ ElainaBot_v2/
         ├── commands.py       # 指令处理器
         ├── reply.py          # 统一回复样式（Markdown / @ / 按钮）
         ├── hooks.py          # before_event：清洗 <@!xxx>、补齐 mentions
-        ├── config.py api.py tokens.py perms.py panel.py
+        ├── config.py api.py tokens.py gallery.py perms.py panel.py
         ├── config.options.yaml
-        ├── assets/panel.html
+        ├── assets/panel.html assets/gallery.html
         └── tests/check_image_gen.py
 ```
 
@@ -67,12 +70,13 @@ admin_ids: []           # 额外管理员（OpenID / UnionID），机器人主�
 max_concurrent: 3       # 同时生图数上限
 user_cooldown: 10       # 同一用户两次生图间隔秒数，0 关闭
 deny_notice: true       # 白名单拦截时是否回一句提示
-reply_with_image: false # true 时除链接外再把图片发出来
 max_prompt_length: 1000
+backend_name: gpt2      # 「正在出图」提示里显示的后端名，留空则用 model
+estimate_seconds: 45    # 「正在出图」提示里显示的预计耗时（秒），仅用于提示
 ```
 
-> `data/` 里有密钥、token 余额和流水，已被 `.gitignore` 排除，不要提交。
-> `size`、`response_format`、`require_space`、`reply_with_image` 在面板配置页是下拉框（`config.options.yaml`）。
+> `data/` 里有密钥、token 余额、流水和生图记录，已被 `.gitignore` 排除，不要提交。
+> `size`、`response_format`、`require_space` 在面板配置页是下拉框（`config.options.yaml`）。
 
 ## 指令
 
@@ -95,8 +99,11 @@ max_prompt_length: 1000
 
 ## Web 面板
 
-启用插件后，面板侧边栏多出「生图 token」页：可以看所有账户余额、按昵称或 key 筛选、
-发放 / 扣除 / 设置余额、查看某个账户的流水。页面走面板自身的登录认证，不需要额外配置。
+启用插件后，面板侧边栏多出两个页面，都走面板自身的登录认证，不需要额外配置：
+
+- **生图 token**：所有账户余额、按昵称或 key 筛选、发放 / 扣除 / 设置余额、查看某个账户的流水。
+- **生图记录**：所有生成成功的图片，卡片式列出图片、提示词、用户、时间、尺寸、花费，
+  支持按提示词 / 用户搜索、加载更多、复制链接、新窗口打开。
 
 插件注册的接口（都在 `/api/ext/image_gen/` 下，默认复用面板登录鉴权）：
 
@@ -105,6 +112,7 @@ max_prompt_length: 1000
 | `GET` | `/api/ext/image_gen/tokens` | 账户列表与当前配置摘要 |
 | `POST` | `/api/ext/image_gen/tokens` | 发放 / 扣除 / 设置余额 |
 | `GET` | `/api/ext/image_gen/ledger?key=...` | 某个账户的流水 |
+| `GET` | `/api/ext/image_gen/images?limit=&offset=&q=` | 生图记录（分页 + 搜索） |
 
 ## 排错
 
@@ -159,13 +167,17 @@ QQ 平台的**群成员 OpenID 与单聊 OpenID 不通用**，所以账户按下
 - **扣费原子性**：`tokens.py` 里所有读改写都在 `asyncio.Lock` 内完成，先预扣再调用接口，
   失败 / 超时 / 被取消都会退还并记流水。
 - **面板归属**：注册页面用 `source_name=ctx.name`，插件目录改名也能正确归属。
+- **Markdown 图片与兜底**：结果消息用 `msg_type=2` 发 `![img #1024px #1024px](链接)`，并带
+  `force_verify_image_resource=True`，图片转存校验不通过就不发，转而回一条链接文本，
+  保证用户总能拿到图。
 
 ## 离线验收
 
-不需要 QQ 凭据：脚本用本地 aiohttp 服务器模拟生图接口，覆盖 20 个场景
-（余额不足、非管理员被拒、发放 / 扣除 / 设置 / 流水 / 排行、成功扣费、上游报错退款、
-超时退款、`画面很模糊` 不误触发、白名单、b64 无图床失败退款、Markdown @ 与按钮、
-`<@!xxx>` 清洗、mentions 补齐、纯文本降级…）。
+不需要 QQ 凭据：脚本用本地 aiohttp 服务器模拟生图接口，覆盖 20 多个场景
+（余额不足、非管理员被拒、发放 / 扣除 / 设置 / 流水 / 排行、进度提示与 9 字提示词计数、
+Markdown 图片 `![img #1024px #1024px](url)`、图片发送失败退回链接、纯文本模式回链接、
+成功扣费、上游报错退款、超时退款、`画面很模糊` 不误触发、白名单、b64 无图床失败退款、
+后台生图记录落盘、`<@!xxx>` 清洗、mentions 补齐、纯文本降级…）。
 
 ```bash
 cd /path/to/ElainaBot_v2      # 机器人根目录

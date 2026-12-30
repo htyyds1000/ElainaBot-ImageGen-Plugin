@@ -70,3 +70,55 @@ async def send(event, text, *, buttons=None):
         except Exception as error:
             ctx.log.warning(f'带按钮的回复发送失败，改为纯文本重试: {error}')
     return await event.reply(content, msg_type=msg_type)
+
+
+def size_pixels(size_text, default=(1024, 1024)):
+    """'1024x1536' → (1024, 1536)；解析不出来时用默认值。"""
+    text = str(size_text or '').lower().replace('*', 'x').replace('×', 'x')
+    parts = [part.strip() for part in text.split('x') if part.strip()]
+    if len(parts) == 2:
+        try:
+            width, height = int(parts[0]), int(parts[1])
+            if width > 0 and height > 0:
+                return width, height
+        except ValueError:
+            pass
+    return default
+
+
+def image_markdown(url, size_text='1024x1024', alt='img'):
+    """QQ Markdown 图片：![img #1024px #1024px](链接)，尺寸由 size 配置决定。"""
+    width, height = size_pixels(size_text)
+    return f'![{alt} #{width}px #{height}px]({url})'
+
+
+def send_ok(data):
+    """reply() 的返回值是否代表发送成功。"""
+    if not isinstance(data, dict):
+        return False
+    if data.get('err_code') or data.get('code'):
+        return False
+    return bool(data.get('id') or data.get('ext_info'))
+
+
+async def send_image(event, url, *, size_text='1024x1024', caption=''):
+    """用 Markdown 图片发送生成结果。
+
+    返回 True 表示 Markdown 图片已成功发送；False 时调用方应改用链接文本兜底
+    （纯文本模式、图片转存校验不通过或发送报错都会返回 False）。
+    """
+    if not use_markdown(getattr(event, 'appid', '')):
+        return False
+    prefix = mention_prefix(event)
+    image = image_markdown(url, size_text)
+    body = f'{caption}\n{image}' if caption else image
+    content = f'{prefix} {body}' if prefix else body
+    try:
+        data = await event.reply(content, msg_type=2, force_verify_image_resource=True)
+    except Exception as error:
+        ctx.log.warning(f'Markdown 图片发送失败，改用链接兜底: {error}')
+        return False
+    if not send_ok(data):
+        ctx.log.warning(f'Markdown 图片发送未成功，改用链接兜底: {data}')
+        return False
+    return True
