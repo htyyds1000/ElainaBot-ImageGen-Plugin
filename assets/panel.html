@@ -77,8 +77,8 @@
 <body>
   <h1>🎨 生图 token 管理</h1>
   <div class="hint">在这里给用户发放、扣除或设置 token。数据来自插件目录的 data/tokens.json 与 data/ledger.json。
-    <code>token_pool</code> 是上游生图接口的余额：每成功出一张扣 <code>cost_per_image</code>，
-    失败不扣；发放 token 时要求「用户余额合计」不超过它；上游充值后改这个数字就等于同步最新余额。</div>
+    <code>token_pool</code> 是上游生图接口的余额：只有出图成功才扣 <code>cost_per_image</code>，
+    失败/超时/取消一律不动账；发放 token 时要求「用户余额合计」不超过它；上游充值后改这个数字就等于同步最新余额。</div>
 
   <div class="cards">
     <div class="card"><div class="label">每张图消耗</div><div class="value" id="cost">-</div></div>
@@ -190,7 +190,7 @@ async function load() {
     $('room').textContent = data.pool_unlimited ? '不限制' : (data.pool_images_left ?? 0) + ' 张';
     $('granted').textContent = (data.balance_total ?? 0) + ' token';
     $('balanceTotal').textContent = (data.pool_granted_total ?? 0) + ' token';
-    $('pool').title = '就是上游生图接口的余额：每成功出一张扣 ' + data.cost_per_image
+    $('pool').title = '就是上游生图接口的余额：只有出图成功才扣 ' + data.cost_per_image
       + ' token，失败不扣；改 data/config.yaml 的 token_pool 等于手动同步上游最新余额（当前设定值 '
       + (data.token_pool || 0) + '）';
     $('api').textContent = data.api_configured ? '已配置' : '未配置';

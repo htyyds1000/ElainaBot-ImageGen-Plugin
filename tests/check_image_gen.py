@@ -52,6 +52,8 @@ async def image_endpoint(request):
     if mode == 'timeout':
         await asyncio.sleep(5)
         return web.json_response({'data': [{'url': 'https://img.example.com/late.png'}]})
+    if mode == 'slow':
+        await asyncio.sleep(1.0)
     if mode == 'b64':
         return web.json_response({'data': [{'b64_json': base64.b64encode(PNG_BYTES).decode()}]})
     return web.json_response({'data': [{'url': 'https://img.example.com/cat.png'}]})
@@ -219,6 +221,30 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m4r', '画 一只猫', user='U1'))
     assert '![img #1024px #1024px]' in joined(replies), replies
 
+    # 4d. 并发不超支：余额只够 1 张时同时发两条，只会有 1 条成功
+    write_plugin_config(root, api_base, token_pool=5000, pool_alert_images=0)
+    await send(plugins, sender, group_event('m5c1', '设置token U3 20', user='OWNER1'))
+    SERVER_STATE['mode'] = 'slow'
+    calls_before = SERVER_STATE['calls']
+    sender_a, sender_b = AsyncMock(), AsyncMock()
+    for one in (sender_a, sender_b):
+        one.reply.return_value = {'id': 'ok'}
+    events = [group_event('m5c2', '画 一只猫', user='U3'), group_event('m5c3', '画 一只猫', user='U3')]
+    prepared = [await get_hook_manager().pipeline('before_event', item) for item in events]
+    await asyncio.gather(
+        plugins.dispatch(prepared[0], sender_a, wait_handlers=True),
+        plugins.dispatch(prepared[1], sender_b, wait_handlers=True),
+    )
+    texts = []
+    for one in (sender_a, sender_b):
+        texts += [call.args[1] for call in one.reply.await_args_list]
+    assert any('token 不足' in item for item in texts), texts
+    assert SERVER_STATE['calls'] == calls_before + 1, f'并发时只应调用接口 1 次: {SERVER_STATE["calls"]}'
+    replies = await send(plugins, sender, direct_event('m5c4', '我的token', user='U3'))
+    assert '余额：**0**' in replies[0], replies
+    SERVER_STATE['mode'] = 'ok'
+    await send(plugins, sender, group_event('m5c5', '设置token U3 0', user='OWNER1'))
+
     # 4c. 接口余额不足时提醒管理员（触发者本人是管理员 → 当前会话提示），同一余额只提醒一次
     await send(plugins, sender, group_event('m4s1', '设置token U1 0', user='OWNER1'))
     await send(plugins, sender, group_event('m4s2', '设置token U2 0', user='OWNER1'))
@@ -267,15 +293,18 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m6', '画 一只狗'))
     text = joined(replies)
     assert '正在出图' in replies[0], replies
-    assert '生图失败' in text and '已退还 20 token' in text, replies
+    assert '生图失败' in text and '本次不扣 token' in text, replies
     assert '当前余额 80' in text, replies
+    # 失败不动账：流水里不该出现退还记录
+    ledger = json.loads((root / 'plugins' / 'image_gen' / 'data' / 'ledger.json').read_text(encoding='utf-8'))
+    assert not [r for r in ledger['records'] if r.get('type') == 'refund'], ledger['records'][-3:]
 
     # 7. 接口超时：退还 token（把超时设为 2 秒，接口要睡 5 秒）
     write_plugin_config(root, api_base, timeout=2)
     SERVER_STATE['mode'] = 'timeout'
     replies = await send(plugins, sender, group_event('m7', '画 一只鸟'))
     text = joined(replies)
-    assert '生图超时' in text and '已退还 20 token' in text, replies
+    assert '生图超时' in text and '本次不扣 token' in text, replies
     assert '当前余额 80' in text, replies
 
     # 8. 不足空格不触发（require_space=true）

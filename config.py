@@ -35,7 +35,7 @@ COMMENTS = {
     'size': '图片尺寸',
     'timeout': '单次生图超时秒数，1-240，默认 240 即 4 分钟',
     'cost_per_image': '每张图消耗的 token 数',
-    'token_pool': '上游生图接口余额（以 token 计，每成功一张扣 cost_per_image）；改这个数字等于手动同步上游最新余额；0 表示不限制',
+    'token_pool': '上游生图接口余额（以 token 计，只有出图成功才扣 cost_per_image）；改这个数字等于手动同步上游最新余额；0 表示不限制',
     'pool_alert_images': '接口余额不足这么多张时提醒管理员（只提醒一次），0 表示不提醒',
     'require_space': 'true 只接受「画 描述词」，false 时「画描述词」也生效',
     'group_whitelist': '群白名单（群 OpenID），留空表示不限制',

@@ -1,8 +1,9 @@
 """token 账本：余额、发放、扣费、退款与流水。
 
 token_pool 是「上游生图接口还剩多少额度」（以 token 计，和 cost_per_image 同单位）：
-  - 每成功出一张图扣 cost_per_image；
-  - 生图失败 / 超时 / 取消不扣，预扣的额度原样退还；
+  - 只有出图成功才扣 cost_per_image；
+  - 生成失败 / 超时 / 取消一律不动账，没有预扣也没有退还；
+  - 并发请求用内存里的「生成中占用」挡超支（不落盘，重启清零）；
   - 发放 token 只是内部记账不花钱，但发放后「所有用户余额之和」不能超过接口余额；
   - 把配置里的数字改掉 = 手动同步上游最新余额。
 
@@ -131,7 +132,7 @@ def _sum_granted(users):
     """所有账户累计发放量之和。
 
     token 池按这个口径走：发出去多少就永久占用多少，
-    用户把 token 花掉、生图失败退还、管理员扣除都不会让它回血。
+    这里只做展示：池子看的是接口余额，发放不扣它。
     """
     total = 0
     for record in users.values():
@@ -162,7 +163,7 @@ def _pool_node(state, pool=None):
       - 配置值变了（含首次启用）→ 直接把它当成新的池子余额，改配置等于重设余额；
       - 没变 → 沿用已扣减过的余额，发放只减不增（用户消费/扣除都不回血）；
       - 配置 <= 0 → 不限制。
-    pool=None 表示这次操作与池子无关（预扣、退还、扣减），保持现状不动。
+    pool=None 表示这次操作与池子无关（扣减等），保持现状不动。
     """
     node = state.get('pool')
     if not isinstance(node, dict):
@@ -221,6 +222,33 @@ def _pool_room(node, allocated, amount):
         'amount': amount,
         'short': allocated + amount - balance,
     }
+
+
+# 生成中的占用（内存，不落盘）：账户 key → token 数；全局接口余额占用
+_pending: dict = {}
+_pool_pending = 0
+
+
+def _release(key, cost, pending_key=''):
+    """释放生成中占用。key / pending_key 只要有一个对得上就减。"""
+    global _pool_pending
+    for target in {str(key or ''), str(pending_key or '')}:
+        if not target:
+            continue
+        held = _pending.get(target)
+        if held:
+            left = held - cost
+            if left > 0:
+                _pending[target] = left
+            else:
+                _pending.pop(target, None)
+            _pool_pending = max(0, _pool_pending - cost)
+            return
+
+
+def _reserve_pool(cost):
+    global _pool_pending
+    _pool_pending += max(0, int(cost))
 
 
 async def _write_ledger(entry):
@@ -345,45 +373,84 @@ async def set_balance(aliases, amount, *, by='', note='', appid='', name='', poo
     return await _mutate(aliases, mutate, appid=appid, name=name, pool=pool)
 
 
-async def reserve(aliases, cost, *, appid='', name='', pool=0):
-    """生图前预扣：用户余额和接口余额一起扣，锁内完成。
+async def begin_draw(aliases, cost, *, appid='', name='', pool=0):
+    """生图前只做检查并登记「生成中占用」，不扣任何账。
 
-    失败原因分两种，附加信息里的 reason 区分：
+    返回 (是否允许, 附加信息)。失败原因看 info['reason']：
       balance_insufficient —— 用户 token 不够
       pool_exhausted       —— 上游接口额度不够
+    成功时 info 里带 pending_key，供 commit_draw / cancel_draw 使用。
     """
     cost = max(0, int(cost))
-
-    def mutate(record, node, allocated):
-        if record['balance'] < cost:
-            return False, {'reason': 'balance_insufficient', 'balance': record['balance'], 'amount': cost}
-        blocked = _pool_exhausted(node, cost)
+    aliases = [str(alias) for alias in aliases if str(alias or '').strip()]
+    if not aliases:
+        return False, {'reason': 'balance_insufficient', 'balance': 0, 'amount': cost}
+    async with _lock:
+        state = await _load(STATE_FILE, _blank_state)
+        node = _pool_node(state, pool)
+        users = _accounts(state)
+        key, record = _ensure(state, aliases, appid=appid, name=name)
+        balance = int(record['balance'] or 0)
+        pending_user = _pending.get(key, 0)
+        if balance - pending_user < cost:
+            return False, {
+                'reason': 'balance_insufficient',
+                'balance': balance,
+                'pending': pending_user,
+                'amount': cost,
+            }
+        blocked = _pool_exhausted(node, cost + _pool_pending)
         if blocked:
+            blocked['pending'] = _pool_pending
+            blocked['short'] = max(0, cost - max(0, int(node.get('balance') or 0) - _pool_pending))
             return False, blocked
-        if not node.get('unlimited'):
-            node['balance'] = int(node.get('balance') or 0) - cost
-        record['balance'] -= cost
-        record['used'] += cost
-        return True, {'type': 'consume', 'amount': -cost, 'by': '', 'balance': record['balance']}
+        _pending[key] = pending_user + cost
+        _reserve_pool(cost)
+        return True, {
+            'pending_key': key,
+            'balance': balance,
+            'cost': cost,
+            'pool_unlimited': bool(node.get('unlimited')),
+            'pool_limit': int(node.get('setting') or 0),
+            'pool_balance': int(node.get('balance') or 0),
+        }
 
-    return await _mutate(aliases, mutate, appid=appid, name=name, pool=pool)
 
-
-async def refund(aliases, cost, *, note='', appid='', name='', pool=0):
-    """生图失败时退还预扣的 token，接口额度也一起退。"""
+async def commit_draw(aliases, cost, *, appid='', name='', pool=0, pending_key=''):
+    """出图成功后真正扣账：用户 token 和接口余额各扣一次，并写 consume 流水。"""
     cost = max(0, int(cost))
-
-    def mutate(record, node, allocated):
+    async with _lock:
+        state = await _load(STATE_FILE, _blank_state)
+        node = _pool_node(state, pool)
+        users = _accounts(state)
+        key, record = _ensure(state, aliases, appid=appid, name=name)
+        _release(key, cost, pending_key)
+        actual = min(int(record['balance'] or 0), cost)
+        record['balance'] = int(record['balance'] or 0) - actual
+        record['used'] = int(record['used'] or 0) + actual
         if not node.get('unlimited'):
-            node['balance'] = int(node.get('balance') or 0) + cost
-        record['balance'] += cost
-        record['used'] = max(0, record['used'] - cost)
-        entry = {'type': 'refund', 'amount': cost, 'by': '', 'balance': record['balance']}
-        if note:
-            entry['note'] = note
-        return True, entry
+            node['balance'] = max(0, int(node.get('balance') or 0) - cost)
+        record['updated_at'] = _now()
+        await _save(STATE_FILE, state)
+        entry = {'ts': _now(), 'key': key, 'type': 'consume', 'amount': -actual, 'by': '', 'balance': record['balance']}
+        if actual != cost:
+            entry['note'] = f'余额不足，实扣 {actual}'
+        await _write_ledger(entry)
+        return True, record['balance'], dict(record), {
+            'pending_key': key,
+            'deducted': actual,
+            'pool_unlimited': bool(node.get('unlimited')),
+            'pool_limit': int(node.get('setting') or 0),
+            'pool_balance': int(node.get('balance') or 0),
+        }
 
-    return await _mutate(aliases, mutate, appid=appid, name=name, pool=pool)
+
+async def cancel_draw(cost, *, pending_key=''):
+    """生成失败 / 超时 / 取消：只释放「生成中占用」，账目一点都不动。"""
+    cost = max(0, int(cost))
+    async with _lock:
+        _release(pending_key, cost, pending_key)
+    return True
 
 
 async def history(aliases, limit=10):

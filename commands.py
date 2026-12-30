@@ -89,13 +89,6 @@ def _get_semaphore(size):
     return _semaphore
 
 
-async def _refund(aliases, cost, appid, name, pool):
-    try:
-        await tokens.refund(aliases, cost, note='生图失败退还', appid=appid, name=name, pool=pool)
-    except Exception as error:
-        ctx.log.exception(f'退还 token 失败: {error}')
-
-
 async def _notify_pool_low(event, settings):
     """接口余额快用完时提醒管理员（同一余额只提醒一次）。"""
     try:
@@ -226,9 +219,7 @@ async def draw(event, match):
         return
 
     pool_setting = settings['token_pool']
-    ok, balance, _, info = await tokens.reserve(
-        aliases, cost, appid=appid, name=name, pool=pool_setting
-    )
+    ok, info = await tokens.begin_draw(aliases, cost, appid=appid, name=name, pool=pool_setting)
     if not ok:
         if info.get('reason') == 'pool_exhausted':
             detail = ''
@@ -243,10 +234,12 @@ async def draw(event, match):
             return
         await reply.send(
             event,
-            f'💸 token 不足：本次需要 {cost}，当前余额 {balance}。\n'
+            f'💸 token 不足：本次需要 {cost}，当前余额 {info.get("balance", 0)}。\n'
             f'请联系管理员在群里 @ 你并发送「发放token @你 {cost}」。',
         )
         return
+    balance = int(info.get('balance') or 0)
+    pending_key = str(info.get('pending_key') or '')
 
     backend = settings['backend_name'] or settings['model']
     estimate = settings['estimate_seconds']
@@ -270,18 +263,21 @@ async def draw(event, match):
     except api.ImageError as error:
         error_message = error.message
     except asyncio.CancelledError:
-        await _refund(aliases, cost, appid, name, pool_setting)
+        await tokens.cancel_draw(cost, pending_key=pending_key)
         raise
     except Exception as error:
         ctx.log.exception(f'生图异常: {error}')
         error_message = '生图过程出现异常'
 
     if not image_url:
-        await _refund(aliases, cost, appid, name, pool_setting)
-        await reply.send(event, f'❌ 生图失败：{error_message}\n已退还 {cost} token，当前余额 {balance + cost}。')
+        await tokens.cancel_draw(cost, pending_key=pending_key)
+        await reply.send(event, f'❌ 生图失败：{error_message}\n本次不扣 token，当前余额 {balance}。')
         return
 
     _touch_cooldown(aliases[0])
+    _, balance, _, _ = await tokens.commit_draw(
+        aliases, cost, appid=appid, name=name, pool=pool_setting, pending_key=pending_key
+    )
     summary = f'✅ 生图完成，消耗 {cost} token，剩余 {balance} token'
     sent = await reply.send_image(event, image_url, size_text=settings['size'], caption=summary)
     if not sent:
