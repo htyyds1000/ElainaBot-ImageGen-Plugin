@@ -27,9 +27,10 @@ try:
 except ModuleNotFoundError:
     raise SystemExit('请在 ElainaBot v2 的根目录下运行：cd 你的机器人根目录 && python <本脚本路径>') from None
 from core.message.event import Event
+from core.module.hook import get_hook_manager
 from core.plugin.manager import PluginManager
 
-PLUGIN_DIR = Path('plugins/image_gen')  # 相对当前目录（机器人根目录）
+PLUGIN_DIR = Path(__file__).resolve().parents[1]  # 插件自身目录（tests/ 的上一级）
 
 # 1x1 透明 PNG，用于 b64_json 分支
 PNG_BYTES = base64.b64decode(
@@ -85,9 +86,16 @@ def direct_event(msg_id, content, user='U1'):
 
 
 async def send(plugins, sender, event):
+    """走一遍 before_event 管道再分发，和真实事件链路一致。"""
     sender.reset_mock()
-    await plugins.dispatch(event, sender, wait_handlers=True)
+    prepared = await get_hook_manager().pipeline('before_event', event)
+    assert prepared is not None, 'before_event 钩子拦截了事件'
+    await plugins.dispatch(prepared, sender, wait_handlers=True)
     return [call.args[1] if len(call.args) > 1 else call.kwargs.get('content', '') for call in sender.reply.await_args_list]
+
+
+def call_kwargs(sender, index=0):
+    return sender.reply.await_args_list[index].kwargs
 
 
 def write_plugin_config(root, api_base, **overrides):
@@ -177,7 +185,7 @@ async def check(root, api_base):
 
     # 10. 余额查询
     replies = await send(plugins, sender, direct_event('m10', '我的token'))
-    assert replies and '余额：80' in replies[0], replies
+    assert replies and '余额：**80**' in replies[0], replies
 
     # 11. b64_json 走图床失败路径 → 不扣费
     write_plugin_config(root, api_base, response_format='b64_json')
@@ -185,7 +193,7 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m11', '画 一张白纸'))
     assert replies and ('生图失败' in replies[0] or 'https://' in replies[0]), replies
     replies = await send(plugins, sender, direct_event('m12', '我的token'))
-    assert '余额：80' in replies[0], replies  # 失败已退还，成功则仍是 80（b64 无图床时按失败处理）
+    assert '余额：**80**' in replies[0], replies  # 失败已退还，成功则仍是 80（b64 无图床时按失败处理）
 
     # 12. 白名单：群白名单未命中时拒绝
     write_plugin_config(root, api_base, group_whitelist=['G_OTHER'], user_whitelist=['U1'])
@@ -220,9 +228,40 @@ async def check(root, api_base):
     replies = await send(plugins, sender, direct_event('m20', '发放token OWNER1 20', user='ADMIN1'))
     assert replies and '发放 20 token' in replies[0], replies
 
-    # 16. 帮助与裸 token 查询
+    # 16. Markdown 模式：群聊回复 @ 触发者，带 msg_type=2 与快捷按钮
+    replies = await send(plugins, sender, group_event('m30', '我的token', user='U1'))
+    assert replies and replies[0].startswith('<@U1>'), replies
+    assert call_kwargs(sender).get('msg_type') == 2, call_kwargs(sender)
+    replies = await send(plugins, sender, group_event('m31', '画帮助', user='U1'))
+    assert call_kwargs(sender).get('buttons'), '帮助回复应带快捷按钮'
+    assert '<qqbot-cmd-input' in replies[0], replies
+
+    # 17. openid 带 - _ 时残留 <@!xxx>，before_event 钩子清洗后仍能命中指令
+    replies = await send(plugins, sender, group_event('m32', '<@!BOT-a_b> 画 一只猫', user='U1'))
+    assert replies and 'https://img.example.com/cat.png' in replies[0], replies
+
+    # 18. mentions 缺少 member_openid 时由钩子补齐，@ 发放依然生效
+    write_plugin_config(root, api_base)
+    thin_mention = [{'id': 'BOT', 'is_you': True}, {'id': 'U9', 'member_nickname': '小九'}]
+    replies = await send(
+        plugins, sender,
+        group_event('m33', '发放token 100', user='OWNER1', mentions=thin_mention),
+    )
+    assert replies and '发放 100 token' in replies[0], replies
+    replies = await send(plugins, sender, group_event('m34', '我的token', user='U9'))
+    assert replies and '余额：**100**' in replies[0], replies
+
+    # 19. 纯文本模式（use_markdown=false）降级为 @昵称，不带可点击标签
+    cfg.set_bot_setting('demo', 'message.use_markdown', False)
+    replies = await send(plugins, sender, group_event('m35', '画帮助', user='U1'))
+    assert replies and replies[0].startswith('@'), replies
+    assert '<qqbot-cmd-input' not in replies[0], replies
+    assert call_kwargs(sender).get('msg_type') == 0, call_kwargs(sender)
+    cfg.set_bot_setting('demo', 'message.use_markdown', True)
+
+    # 20. 帮助与裸 token 查询
     replies = await send(plugins, sender, group_event('m21', '画帮助'))
-    assert replies and '画 描述词' in replies[0], replies
+    assert replies and 'AI 生图' in replies[0], replies
     replies = await send(plugins, sender, group_event('m22', '生图帮助'))
     assert replies and 'token 余额' in replies[0], replies
     replies = await send(plugins, sender, direct_event('m23', 'token', user='U1'))
@@ -234,7 +273,8 @@ async def check(root, api_base):
 async def main():
     root = Path(tempfile.mkdtemp(prefix='image_gen_check_'))
     (root / 'config').mkdir()
-    shutil.copytree(PLUGIN_DIR, root / 'plugins' / 'image_gen')
+    shutil.copytree(PLUGIN_DIR, root / 'plugins' / 'image_gen',
+                    ignore=shutil.ignore_patterns('__pycache__', 'data', 'tests'))
     (root / 'config' / 'bot.yaml').write_text(
         yaml.safe_dump(
             {
@@ -275,6 +315,6 @@ async def main():
 
 
 if __name__ == '__main__':
-    if not PLUGIN_DIR.is_dir():
-        raise SystemExit(f'找不到 {PLUGIN_DIR}，请确认插件已放到机器人根目录的 plugins/ 下')
+    if not (PLUGIN_DIR / 'main.py').is_file():
+        raise SystemExit(f'找不到插件入口: {PLUGIN_DIR / "main.py"}')
     asyncio.run(main())

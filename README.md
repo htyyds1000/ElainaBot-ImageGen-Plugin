@@ -19,14 +19,38 @@
 - **只有管理员能发放**：机器人配置里的 `owner_ids` 自动是管理员，还可在插件配置追加 `admin_ids`。
 - **两层白名单**：群白名单、用户白名单，留空表示不限制。
 - **双入口**：聊天指令 + Web 面板「生图 token」页（列表、发放 / 扣除 / 设置、流水）。
+- **跟随机器人消息样式**：默认 Markdown 下发可点击蓝字指令、群聊 @ 触发者、常用指令带快捷按钮；
+  `message.use_markdown: false` 时自动降级成纯文本 `@昵称`。
 - **OpenAI 兼容接口**：`/v1/images/generations`，填 `api_base` / `api_key` / `model` 即可换服务商；
   返回 `url` 直接回链接，返回 `b64_json` 时自动走图床模块转成链接。
 
 ## 安装
 
-1. 把本仓库的 `plugins/image_gen` 拷到 ElainaBot v2 根目录的 `plugins/` 下（本仓库已按机器人根目录结构摆放）。
-2. 在 Web 面板「插件」里刷新并启用 `image_gen`，应看到 **8 个处理器**。
-3. 首次加载会自动生成 `plugins/image_gen/data/config.yaml`，填入你的接口密钥：
+本仓库**整个目录就是插件目录**，克隆到机器人根目录的 `plugins/` 下即可（目录名就是插件名）：
+
+```bash
+cd 你的ElainaBot_v2/plugins
+git clone https://github.com/htyyds1000/ElainaBot-ImageGen-Plugin.git image_gen
+```
+
+不想用 git 就新建 `plugins/image_gen/`，把本仓库文件（除 `.git`）拷进去。结构：
+
+```text
+ElainaBot_v2/
+└── plugins/
+    └── image_gen/            # 本仓库
+        ├── main.py           # 唯一入口
+        ├── commands.py       # 指令处理器
+        ├── reply.py          # 统一回复样式（Markdown / @ / 按钮）
+        ├── hooks.py          # before_event：清洗 <@!xxx>、补齐 mentions
+        ├── config.py api.py tokens.py perms.py panel.py
+        ├── config.options.yaml
+        ├── assets/panel.html
+        └── tests/check_image_gen.py
+```
+
+然后在 Web 面板「插件」里刷新并启用 `image_gen`，应看到 **8 个处理器**。
+首次加载会自动生成 `data/config.yaml`，填入接口密钥：
 
 ```yaml
 api_base: https://api.xyjun.fun/v1/images/generations
@@ -47,7 +71,8 @@ reply_with_image: false # true 时除链接外再把图片发出来
 max_prompt_length: 1000
 ```
 
-> `plugins/image_gen/data/` 里有密钥和用户 token 数据，已被 `.gitignore` 排除，不要提交。
+> `data/` 里有密钥、token 余额和流水，已被 `.gitignore` 排除，不要提交。
+> `size`、`response_format`、`require_space`、`reply_with_image` 在面板配置页是下拉框（`config.options.yaml`）。
 
 ## 指令
 
@@ -73,7 +98,7 @@ max_prompt_length: 1000
 启用插件后，面板侧边栏多出「生图 token」页：可以看所有账户余额、按昵称或 key 筛选、
 发放 / 扣除 / 设置余额、查看某个账户的流水。页面走面板自身的登录认证，不需要额外配置。
 
-插件注册的接口：
+插件注册的接口（都在 `/api/ext/image_gen/` 下，默认复用面板登录鉴权）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -91,34 +116,35 @@ QQ 平台的**群成员 OpenID 与单聊 OpenID 不通用**，所以账户按下
 因此推荐：**在群里 @ 对方发放，并在同一个群使用**；或让管理员用 UnionID 发放。
 同一个用户在群里被 @ 过一次后，各场景的 ID 都会记到同一账户，之后两边都能命中。
 
+## 实现说明
+
+几个踩过的框架细节，代码里都处理了：
+
+- **`<@!openid>` 残留**：框架 `sanitize_content` 剥 @ 的正则是 `<@!?[A-Za-z0-9]+>`，
+  openid 里带 `-`/`_` 时会漏掉，残留的标记留在正文开头会让锚定的 `^画` 指令直接匹配失败
+  （表现为「指令毫无反应」）。`hooks.py` 用 `before_event` 钩子统一清洗，顺便补齐
+  `mentions` 里缺失的 `member_openid`。
+- **超时不阻塞别人**：处理器最长等待 300 秒，而框架给每条事件开独立任务，所以 240 秒的生图
+  不会卡住其他消息；另加 `max_concurrent` 并发上限和 `user_cooldown` 冷却兜底。
+- **`画面很模糊` 不该出图**：`require_space: true` 时只认带空格的「画 描述词」，
+  不带空格的句子静默跳过，避免误扣 token。
+- **扣费原子性**：`tokens.py` 里所有读改写都在 `asyncio.Lock` 内完成，先预扣再调用接口，
+  失败 / 超时 / 被取消都会退还并记流水。
+- **面板归属**：注册页面用 `source_name=ctx.name`，插件目录改名也能正确归属。
+
 ## 离线验收
 
-不需要 QQ 凭据：脚本用本地 aiohttp 服务器模拟生图接口，覆盖成功、报错、超时、白名单、
-token 发放与扣费等 16 个场景。
+不需要 QQ 凭据：脚本用本地 aiohttp 服务器模拟生图接口，覆盖 20 个场景
+（余额不足、非管理员被拒、发放 / 扣除 / 设置 / 流水 / 排行、成功扣费、上游报错退款、
+超时退款、`画面很模糊` 不误触发、白名单、b64 无图床失败退款、Markdown @ 与按钮、
+`<@!xxx>` 清洗、mentions 补齐、纯文本降级…）。
 
 ```bash
 cd /path/to/ElainaBot_v2      # 机器人根目录
-python check_image_gen.py
+python plugins/image_gen/tests/check_image_gen.py
 # → image_gen 验收通过
-```
-
-## 目录结构
-
-```text
-plugins/image_gen/
-├── main.py              # 入口：注册指令与面板，__plugin_meta__
-├── commands.py          # 画 / 我的token / 发放token 等指令
-├── config.py            # 配置默认值与读取
-├── api.py               # 生图接口调用，240 秒超时
-├── tokens.py            # token 账本：余额、发放、扣费、退款、流水
-├── perms.py             # 白名单与管理员判定
-├── panel.py             # Web 面板页面与接口
-├── config.options.yaml  # 面板下拉选项
-├── assets/panel.html    # token 管理页
-├── README.md            # 插件内部说明与排错
-└── data/                # 运行时生成（config.yaml / tokens.json / ledger.json），不入库
 ```
 
 ## 许可
 
-MIT
+MIT，见 [LICENSE](LICENSE)。

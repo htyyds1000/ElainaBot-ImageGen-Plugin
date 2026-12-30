@@ -8,7 +8,7 @@ from core.message.event import MESSAGE_TYPES
 from core.plugin.context import ctx
 from core.plugin.decorators import handler
 
-from . import api, config, perms, tokens
+from . import api, config, perms, reply, tokens
 
 _ACTIONS = {
     '发放': 'grant',
@@ -35,15 +35,26 @@ def _display_name(event):
     return _clean(getattr(event, 'member_nickname', '')) or _clean(getattr(event, 'username', ''))
 
 
-def _usage(settings):
+def _usage(settings, markdown=True):
+    """用法说明。Markdown 模式下把指令做成可点击蓝字。"""
     cost = settings['cost_per_image']
-    lines = [
-        '🎨 生图指令：画 描述词',
-        '例如：画 一只戴着围巾的橘猫，水彩风格',
-        f'💰 每张消耗 {cost} token，超时时间 {settings["timeout"]} 秒',
-        '📊 发送「我的token」查看余额',
-        '👑 管理员可用：' + _HELP_ACTIONS,
-    ]
+    if markdown:
+        cmd = reply.command_tag
+        lines = [
+            '🎨 **AI 生图**',
+            f'发送 {cmd("画 一只戴着围巾的橘猫")} 即可出图',
+            f'💰 每张消耗 **{cost}** token，超时时间 {settings["timeout"]} 秒',
+            f'📊 查余额 {cmd("我的token")}',
+            f'👑 管理员：{cmd("发放token @某人 100")} 发放，{cmd("画帮助")} 看全部',
+        ]
+    else:
+        lines = [
+            '🎨 AI 生图：画 描述词',
+            '例如：画 一只戴着围巾的橘猫',
+            f'💰 每张消耗 {cost} token，超时时间 {settings["timeout"]} 秒',
+            '📊 发送「我的token」查余额',
+            '👑 管理员可用：' + _HELP_ACTIONS,
+        ]
     return '\n'.join(lines)
 
 
@@ -52,9 +63,7 @@ def _cooldown_left(key, cooldown):
         return 0
     last = _cooldowns.get(key, 0)
     left = int(cooldown - (time.monotonic() - last))
-    if left <= 0:
-        return 0
-    return left
+    return left if left > 0 else 0
 
 
 def _touch_cooldown(key):
@@ -118,21 +127,23 @@ async def _upload_b64(event, b64_text):
 @handler(r'^(?:生图帮助|生图说明)$', name='生图帮助', desc='查看生图用法', priority=20, block=True, event_types=MESSAGE_TYPES)
 async def draw_help(event, match):
     settings = config.current()
+    markdown = reply.use_markdown(getattr(event, 'appid', ''))
     info = await tokens.balance(perms.identity_aliases(event))
     allowed, reason = perms.allow(event, settings)
-    lines = [_usage(settings), f'💰 你的 token 余额：{info["balance"]}']
+    lines = [_usage(settings, markdown), f'💰 你的 token 余额：**{info["balance"]}**']
     if not allowed:
-        lines.append('🚫 当前会话不在白名单内，暂时无法生图' + ('（群未加入白名单）' if reason == 'group' else '（你不在用户白名单）'))
-    await event.reply('\n'.join(lines), msg_type=0)
+        text = '当前群未加入生图白名单' if reason == 'group' else '你不在生图用户白名单内'
+        lines.append(f'🚫 {text}，暂时无法生图')
+    buttons = reply.quick_buttons(['我的token', '画 一只猫'], primary='画 一只猫')
+    await reply.send(event, '\n'.join(lines), buttons=buttons)
 
 
 @handler(r'^画$', name='生图用法', desc='只发「画」时给出用法', priority=20, block=True, event_types=MESSAGE_TYPES)
 async def draw_usage(event, match):
     settings = config.current()
-    await event.reply(
-        f"请在「画」后面加上描述词，例如：画 一只戴着围巾的橘猫\n每张消耗 {settings['cost_per_image']} token。",
-        msg_type=0,
-    )
+    markdown = reply.use_markdown(getattr(event, 'appid', ''))
+    tip = reply.command_tag('画 一只戴着围巾的橘猫') if markdown else '画 一只戴着围巾的橘猫'
+    await reply.send(event, f'请在「画」后面加上描述词，例如：{tip}\n每张消耗 {settings["cost_per_image"]} token。')
 
 
 @handler(r'^画(\s+)?(.+)$', name='AI 生图', desc='画 描述词', event_types=MESSAGE_TYPES)
@@ -144,17 +155,17 @@ async def draw(event, match):
         return
     prompt = (match.group(2) or '').strip()
     if not prompt:
-        await event.reply(_usage(settings), msg_type=0)
+        await reply.send(event, _usage(settings, reply.use_markdown(getattr(event, 'appid', ''))))
         return
     if len(prompt) > settings['max_prompt_length']:
-        await event.reply(f'描述词太长了，请控制在 {settings["max_prompt_length"]} 字以内。', msg_type=0)
+        await reply.send(event, f'描述词太长了，请控制在 {settings["max_prompt_length"]} 字以内。')
         return
 
     allowed, reason = perms.allow(event, settings)
     if not allowed:
         if settings['deny_notice']:
             text = '当前群未加入生图白名单。' if reason == 'group' else '你不在生图用户白名单内。'
-            await event.reply(f'🚫 {text}', msg_type=0)
+            await reply.send(event, f'🚫 {text}')
         return
 
     aliases = perms.identity_aliases(event)
@@ -164,15 +175,15 @@ async def draw(event, match):
 
     left = _cooldown_left(aliases[0], settings['user_cooldown'])
     if left > 0:
-        await event.reply(f'⏳ 生成太快了，请 {left} 秒后再试。', msg_type=0)
+        await reply.send(event, f'⏳ 生成太快了，请 {left} 秒后再试。')
         return
 
     ok, balance, _ = await tokens.reserve(aliases, cost, appid=appid, name=name)
     if not ok:
-        await event.reply(
+        await reply.send(
+            event,
             f'💸 token 不足：本次需要 {cost}，当前余额 {balance}。\n'
             f'请联系管理员在群里 @ 你并发送「发放token @你 {cost}」。',
-            msg_type=0,
         )
         return
 
@@ -199,16 +210,15 @@ async def draw(event, match):
 
     if not image_url:
         await _refund(aliases, cost, appid, name)
-        await event.reply(
-            f'❌ 生图失败：{error_message}\n已退还 {cost} token，当前余额 {balance + cost}。',
-            msg_type=0,
-        )
+        await reply.send(event, f'❌ 生图失败：{error_message}\n已退还 {cost} token，当前余额 {balance + cost}。')
         return
 
     _touch_cooldown(aliases[0])
-    await event.reply(
+    buttons = reply.quick_buttons(['我的token', '画帮助'])
+    await reply.send(
+        event,
         f'✅ 生图完成\n🖼 {image_url}\n💰 消耗 {cost} token，剩余 {balance} token',
-        msg_type=0,
+        buttons=buttons,
     )
     if settings['reply_with_image']:
         try:
@@ -228,10 +238,9 @@ async def draw(event, match):
 )
 async def my_tokens(event, match):
     info = await tokens.balance(perms.identity_aliases(event))
-    await event.reply(
-        f'💰 token 余额：{info["balance"]}\n'
-        f'累计获得 {info["granted"]}，累计消耗 {info["used"]}',
-        msg_type=0,
+    await reply.send(
+        event,
+        f'💰 token 余额：**{info["balance"]}**\n累计获得 {info["granted"]}，累计消耗 {info["used"]}',
     )
 
 
@@ -270,36 +279,33 @@ def _target_aliases(event, target_text):
 async def manage_tokens(event, match):
     settings = config.current()
     if not perms.is_admin(event, settings):
-        await event.reply('❌ 只有管理员可以发放或调整 token。', msg_type=0)
+        await reply.send(event, '❌ 只有管理员可以发放或调整 token。')
         return
 
     action = _ACTIONS.get(match.group(1), 'grant')
     target_text, amount = _parse_amount(match.group(2) or '')
     aliases, label = _target_aliases(event, target_text)
     if not aliases:
-        await event.reply(
-            f'没找到目标用户。请在群里 @ 对方，或直接写 OpenID：\n{_HELP_ACTIONS}',
-            msg_type=0,
-        )
+        await reply.send(event, f'没找到目标用户。请在群里 @ 对方，或直接写 OpenID：\n{_HELP_ACTIONS}')
         return
     if amount is None or amount < 0:
-        await event.reply(f'请给出数量，例如：{_HELP_ACTIONS}', msg_type=0)
+        await reply.send(event, f'请给出数量，例如：{_HELP_ACTIONS}')
         return
     if action in ('grant', 'deduct') and amount == 0:
-        await event.reply('数量需要大于 0。', msg_type=0)
+        await reply.send(event, '数量需要大于 0。')
         return
 
     by = _display_name(event) or _clean(event.raw_user_id)
     appid = _clean(event.appid)
     if action == 'grant':
         _, balance, _ = await tokens.grant(aliases, amount, by=by, appid=appid, name=label)
-        await event.reply(f'✅ 已给 {label} 发放 {amount} token，当前余额 {balance}。', msg_type=0)
+        await reply.send(event, f'✅ 已给 {label} 发放 {amount} token，当前余额 {balance}。')
     elif action == 'deduct':
         _, balance, _ = await tokens.deduct(aliases, amount, by=by, appid=appid, name=label)
-        await event.reply(f'✅ 已扣除 {label} 的 {amount} token，当前余额 {balance}。', msg_type=0)
+        await reply.send(event, f'✅ 已扣除 {label} 的 {amount} token，当前余额 {balance}。')
     else:
         _, balance, _ = await tokens.set_balance(aliases, amount, by=by, appid=appid, name=label)
-        await event.reply(f'✅ 已将 {label} 的 token 余额设为 {balance}。', msg_type=0)
+        await reply.send(event, f'✅ 已将 {label} 的 token 余额设为 {balance}。')
 
 
 @handler(
@@ -311,7 +317,7 @@ async def manage_tokens(event, match):
 async def token_history(event, match):
     settings = config.current()
     if not perms.is_admin(event, settings):
-        await event.reply('❌ 只有管理员可以查看 token 流水。', msg_type=0)
+        await reply.send(event, '❌ 只有管理员可以查看 token 流水。')
         return
     target_text = _clean(match.group(1))
     aliases, label = _target_aliases(event, target_text)
@@ -320,7 +326,7 @@ async def token_history(event, match):
         label = _display_name(event) or '自己'
     records = await tokens.history(aliases, limit=10)
     if not records:
-        await event.reply(f'{label} 还没有 token 流水。', msg_type=0)
+        await reply.send(event, f'{label} 还没有 token 流水。')
         return
     lines = [f'📜 {label} 最近 {len(records)} 条流水：']
     for entry in records:
@@ -333,21 +339,21 @@ async def token_history(event, match):
         by = _clean(entry.get('by'))
         suffix = f'（{by}）' if by else ''
         lines.append(f'{stamp} {kind} {sign}{amount} → 余额 {entry.get("balance")}{suffix}')
-    await event.reply('\n'.join(lines), msg_type=0)
+    await reply.send(event, '\n'.join(lines))
 
 
 @handler(r'(?i)^token\s*(?:列表|排行|榜单)$', name='token 排行', desc='查看 token 余额排行', event_types=MESSAGE_TYPES)
 async def token_ranking(event, match):
     settings = config.current()
     if not perms.is_admin(event, settings):
-        await event.reply('❌ 只有管理员可以查看 token 排行。', msg_type=0)
+        await reply.send(event, '❌ 只有管理员可以查看 token 排行。')
         return
     accounts = await tokens.list_accounts(limit=10)
     if not accounts:
-        await event.reply('还没有任何 token 账户。', msg_type=0)
+        await reply.send(event, '还没有任何 token 账户。')
         return
     lines = ['🏆 token 余额排行（前 10）']
     for index, account in enumerate(accounts, start=1):
         who = account['name'] or account['key']
-        lines.append(f'{index}. {who} — {account["balance"]}（已消耗 {account["used"]}）')
-    await event.reply('\n'.join(lines), msg_type=0)
+        lines.append(f'{index}. {who} — **{account["balance"]}**（已消耗 {account["used"]}）')
+    await reply.send(event, '\n'.join(lines))

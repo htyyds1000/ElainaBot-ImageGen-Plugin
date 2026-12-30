@@ -19,7 +19,7 @@ register_page(
     key=PAGE_KEY,
     label='生图 token',
     source='plugin',
-    source_name='image_gen',
+    source_name=ctx.name,
     html_file=ctx.get_resource_path('assets/panel.html'),
     icon='image',
 )

@@ -4,7 +4,7 @@
 token 由管理员用「发放token @某人 100」发放，面板里也有管理页面。
 """
 
-from . import commands, config  # noqa: F401
+from . import commands, config, hooks  # noqa: F401  # hooks 导入即注册 before_event 钩子
 from . import panel  # noqa: F401  # 导入即注册 Web 面板页面与接口
 
 __plugin_meta__ = {
