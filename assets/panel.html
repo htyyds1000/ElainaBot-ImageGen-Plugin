@@ -77,12 +77,15 @@
 <body>
   <h1>🎨 生图 token 管理</h1>
   <div class="hint">在这里给用户发放、扣除或设置 token。数据来自插件目录的 data/tokens.json 与 data/ledger.json。
-    发放总量受 <code>token_pool</code> 限制（按累计发放计，用户消费或扣除都不恢复额度），超过就会失败并提示。</div>
+    <code>token_pool</code> 就是池子余额：发一次扣一次，用户消费/扣除都不恢复；
+    把这个数字改掉就等于直接重设池子余额。</div>
 
   <div class="cards">
     <div class="card"><div class="label">每张图消耗</div><div class="value" id="cost">-</div></div>
-    <div class="card"><div class="label">token 池（累计已发 / 上限）</div><div class="value" id="pool">-</div></div>
-    <div class="card"><div class="label">剩余可发放</div><div class="value" id="room">-</div></div>
+    <div class="card"><div class="label">token 池余额（可发放）</div><div class="value" id="pool">-</div></div>
+    <div class="card"><div class="label">池子设定值</div><div class="value" id="room">-</div></div>
+    <div class="card"><div class="label">累计已发放</div><div class="value" id="granted">-</div></div>
+    <div class="card"><div class="label">用户余额合计</div><div class="value" id="balanceTotal">-</div></div>
     <div class="card"><div class="label">账户数量</div><div class="value" id="count">-</div></div>
     <div class="card"><div class="label">接口密钥</div><div class="value" id="api">-</div></div>
     <div class="card"><div class="label">群白名单</div><div class="value" id="gw">-</div></div>
@@ -183,11 +186,11 @@ async function load() {
     const data = await api('/api/ext/image_gen/tokens');
     accounts = data.accounts || [];
     $('cost').textContent = data.cost_per_image + ' token';
-    $('pool').textContent = data.pool_unlimited
-      ? '不限制（累计已发 ' + data.pool_total + '）'
-      : data.pool_total + ' / ' + data.token_pool;
-    $('pool').title = '用户手上未消费的余额合计：' + (data.balance_total ?? 0) + ' token';
-    $('room').textContent = data.pool_unlimited ? '不限制' : data.pool_room + ' token';
+    $('pool').textContent = data.pool_unlimited ? '不限制' : data.pool_balance + ' token';
+    $('room').textContent = data.pool_unlimited ? '0（不限制）' : data.token_pool + ' token';
+    $('granted').textContent = (data.pool_granted_total ?? 0) + ' token';
+    $('balanceTotal').textContent = (data.balance_total ?? 0) + ' token';
+    $('pool').title = '发放一次扣一次，用户消费/扣除都不恢复；改 data/config.yaml 的 token_pool 就等于重设这个余额';
     $('api').textContent = data.api_configured ? '已配置' : '未配置';
     $('gw').textContent = (data.group_whitelist || []).length ? (data.group_whitelist.length + ' 个') : '不限制';
     $('uw').textContent = (data.user_whitelist || []).length ? (data.user_whitelist.length + ' 个') : '不限制';

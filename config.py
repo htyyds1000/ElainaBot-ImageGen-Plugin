@@ -34,7 +34,7 @@ COMMENTS = {
     'size': '图片尺寸',
     'timeout': '单次生图超时秒数，1-240，默认 240 即 4 分钟',
     'cost_per_image': '每张图消耗的 token 数',
-    'token_pool': '累计发放总量上限（发出去就永久占用，消费/扣除都不恢复）；超过就拒绝发放；0 表示不限制',
+    'token_pool': 'token 池余额（还能发放的总量）。发一次扣一次，用户消费/扣除都不恢复；改这个数字就等于直接重设池子余额；0 表示不限制',
     'require_space': 'true 只接受「画 描述词」，false 时「画描述词」也生效',
     'group_whitelist': '群白名单（群 OpenID），留空表示不限制',
     'user_whitelist': '用户白名单（OpenID / UnionID），留空表示不限制',

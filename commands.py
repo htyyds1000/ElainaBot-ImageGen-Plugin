@@ -138,8 +138,10 @@ async def draw_help(event, match):
     allowed, reason = perms.allow(event, settings)
     pool = await tokens.pool_status(settings['token_pool'])
     lines = [_usage(settings, markdown), f'💰 你的 token 余额：**{info["balance"]}**']
-    if not pool['unlimited']:
-        lines.append(f'🏦 token 池：累计已发 {pool["total"]} / 上限 {pool["limit"]}，剩余可发 {pool["room"]}')
+    if pool['unlimited']:
+        lines.append('🏦 token 池：不限制')
+    else:
+        lines.append(f'🏦 token 池还剩 **{pool["balance"]}** 可发放（设定值 {pool["limit"]}）')
     if not allowed:
         text = '当前群未加入生图白名单' if reason == 'group' else '你不在生图用户白名单内'
         lines.append(f'🚫 {text}，暂时无法生图')
@@ -335,10 +337,9 @@ async def manage_tokens(event, match):
     if not ok and info.get('reason') == 'pool_exceeded':
         await reply.send(
             event,
-            f'❌ 发放失败：token 池上限 {info["limit"]}，累计已发 {info["total"]}，'
-            f'剩余可发 {info["room"]}，本次需要 {info["amount"]}。\n'
-            f'池子按累计发放计，用户消费或扣除都不会恢复额度；'
-            f'需要更多额度请调高 data/config.yaml 里的 token_pool。',
+            f'❌ 发放失败：token 池只剩 {info["balance"]}，本次需要 {info["amount"]}'
+            f'（还差 {info["short"]}）。\n'
+            f'把 data/config.yaml 里的 token_pool 改大即可（改这个数字就等于直接重设池子余额）。',
         )
         return
     if not ok:

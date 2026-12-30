@@ -149,19 +149,53 @@ def _sum_balances(users):
     return total
 
 
-def _pool_info(pool, total, amount):
-    """pool<=0 表示不限；返回 None 表示可以发放，否则返回超限说明。"""
-    pool = int(pool or 0)
+def _pool_node(state, pool=None):
+    """同步 token 池余额，返回池子节点。
+
+    token_pool 就是「池子余额」：
+      - 配置值变了（含首次启用）→ 直接把它当成新的池子余额，改配置等于重设余额；
+      - 没变 → 沿用已扣减过的余额，发放只减不增（用户消费/扣除都不回血）；
+      - 配置 <= 0 → 不限制。
+    pool=None 表示这次操作与池子无关（预扣、退还、扣减），保持现状不动。
+    """
+    node = state.get('pool')
+    if not isinstance(node, dict):
+        node = {}
+    state['pool'] = node
+    if pool is None:
+        node.setdefault('setting', 0)
+        node.setdefault('balance', 0)
+        node.setdefault('unlimited', True)
+        return node
+    pool = max(0, int(pool or 0))
     if pool <= 0:
+        node['setting'] = 0
+        node['balance'] = 0
+        node['unlimited'] = True
+        return node
+    balance = node.get('balance')
+    if node.get('setting') != pool or not isinstance(balance, int):
+        balance = pool
+    node['setting'] = pool
+    node['balance'] = max(0, int(balance))
+    node['unlimited'] = False
+    return node
+
+
+def _pool_blocked(node, amount):
+    """返回 None 表示可以发放，否则返回超限说明。"""
+    if node.get('unlimited'):
         return None
-    if total + amount <= pool:
+    balance = int(node.get('balance') or 0)
+    amount = max(0, int(amount))
+    if amount <= balance:
         return None
     return {
         'reason': 'pool_exceeded',
-        'limit': pool,
-        'total': total,
-        'room': max(0, pool - total),
+        'limit': int(node.get('setting') or 0),
+        'balance': balance,
         'amount': amount,
+        'short': amount - balance,
     }
 
 
@@ -177,10 +211,10 @@ async def _write_ledger(entry):
     await _save(LEDGER_FILE, ledger)
 
 
-async def _mutate(aliases, mutate, *, appid='', name=''):
+async def _mutate(aliases, mutate, *, appid='', name='', pool=None):
     """在锁内修改账户。
 
-    mutate(record, total) 返回 (是否生效, 流水内容或失败原因)。
+    mutate(record, node) 返回 (是否生效, 流水内容或失败原因)，node 是 token 池节点。
     返回 (是否生效, 当前余额, 账户快照, 附加信息)。
     """
     aliases = [str(alias) for alias in aliases if str(alias or '').strip()]
@@ -190,16 +224,20 @@ async def _mutate(aliases, mutate, *, appid='', name=''):
         state = await _load(STATE_FILE, _blank_state)
         users = _accounts(state)
         key, record = _ensure(state, aliases, appid=appid, name=name)
-        before = record['granted']
-        total = _sum_granted(users)
-        ok, entry = mutate(record, total)
+        node = _pool_node(state, pool)
+        ok, entry = mutate(record, node)
         if not ok:
             return False, record['balance'], dict(record), (entry if isinstance(entry, dict) else {})
         record['updated_at'] = _now()
         await _save(STATE_FILE, state)
         if entry:
             await _write_ledger({'ts': _now(), 'key': key, **entry})
-        return True, record['balance'], dict(record), {'total': total - before + record['granted']}
+        info = {
+            'pool_unlimited': bool(node.get('unlimited')),
+            'pool_limit': int(node.get('setting') or 0),
+            'pool_balance': int(node.get('balance') or 0),
+        }
+        return True, record['balance'], dict(record), info
 
 
 async def balance(aliases):
@@ -228,10 +266,12 @@ async def grant(aliases, amount, *, by='', note='', appid='', name='', pool=0):
     """发放 token。总量超过 pool（>0 时生效）直接失败，返回的附加信息里带超限说明。"""
     amount = max(0, int(amount))
 
-    def mutate(record, total):
-        blocked = _pool_info(pool, total, amount)
+    def mutate(record, node):
+        blocked = _pool_blocked(node, amount)
         if blocked:
             return False, blocked
+        if not node.get('unlimited'):
+            node['balance'] = int(node.get('balance') or 0) - amount
         record['balance'] += amount
         record['granted'] += amount
         entry = {'type': 'grant', 'amount': amount, 'by': by, 'balance': record['balance']}
@@ -239,14 +279,14 @@ async def grant(aliases, amount, *, by='', note='', appid='', name='', pool=0):
             entry['note'] = note
         return True, entry
 
-    return await _mutate(aliases, mutate, appid=appid, name=name)
+    return await _mutate(aliases, mutate, appid=appid, name=name, pool=pool)
 
 
 async def deduct(aliases, amount, *, by='', note='', appid='', name=''):
     """扣减 token，余额不足时扣到 0。"""
     amount = max(0, int(amount))
 
-    def mutate(record, total):
+    def mutate(record, node):
         actual = min(record['balance'], amount)
         record['balance'] -= actual
         entry = {'type': 'deduct', 'amount': -actual, 'by': by, 'balance': record['balance']}
@@ -261,11 +301,13 @@ async def set_balance(aliases, amount, *, by='', note='', appid='', name='', poo
     """把余额直接设为某个值。调高时同样受 pool 限制。"""
     amount = max(0, int(amount))
 
-    def mutate(record, total):
+    def mutate(record, node):
         delta = amount - record['balance']
-        blocked = _pool_info(pool, total, delta)
+        blocked = _pool_blocked(node, delta)
         if blocked:
             return False, blocked
+        if delta > 0 and not node.get('unlimited'):
+            node['balance'] = int(node.get('balance') or 0) - delta
         record['balance'] = amount
         if delta > 0:
             record['granted'] += delta
@@ -274,14 +316,14 @@ async def set_balance(aliases, amount, *, by='', note='', appid='', name='', poo
             entry['note'] = note
         return True, entry
 
-    return await _mutate(aliases, mutate, appid=appid, name=name)
+    return await _mutate(aliases, mutate, appid=appid, name=name, pool=pool)
 
 
 async def reserve(aliases, cost, *, appid='', name=''):
     """生图前预扣，余额不足返回 False。"""
     cost = max(0, int(cost))
 
-    def mutate(record, total):
+    def mutate(record, node):
         if record['balance'] < cost:
             return False, None
         record['balance'] -= cost
@@ -295,7 +337,7 @@ async def refund(aliases, cost, *, note='', appid='', name=''):
     """生图失败时退还预扣的 token。"""
     cost = max(0, int(cost))
 
-    def mutate(record, total):
+    def mutate(record, node):
         record['balance'] += cost
         record['used'] = max(0, record['used'] - cost)
         entry = {'type': 'refund', 'amount': cost, 'by': '', 'balance': record['balance']}
@@ -324,23 +366,24 @@ async def history(aliases, limit=10):
 
 
 async def pool_status(pool=0):
-    """token 池用量。
+    """token 池状态。
 
-    total 是累计发放量（池子口径，只增不减）；
-    balance_total 是用户手上还没花掉的余额合计，仅供参考。
+    balance 是池子还剩多少可发放额度（发放只减不增）；
+    granted_total 是所有账户历史累计发放量，balance_total 是用户手上未消费的余额合计，
+    两者都只用于面板展示。
     """
     async with _lock:
         state = await _load(STATE_FILE, _blank_state)
+        node = _pool_node(state, pool)
         users = _accounts(state)
-        total = _sum_granted(users)
+        granted_total = _sum_granted(users)
         balance_total = _sum_balances(users)
-    pool = max(0, int(pool or 0))
     return {
-        'limit': pool,
-        'total': total,
-        'room': max(0, pool - total) if pool else 0,
+        'unlimited': bool(node.get('unlimited')),
+        'limit': int(node.get('setting') or 0),
+        'balance': int(node.get('balance') or 0),
+        'granted_total': granted_total,
         'balance_total': balance_total,
-        'unlimited': pool <= 0,
     }
 
 
