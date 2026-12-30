@@ -163,30 +163,42 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m4', '发放token  <@!U2> 100', user='ADMIN1', mentions=mention))
     assert replies and '发放 100 token' in replies[0], replies
 
-    # 4b. token 池上限：发放会让总额超过 token_pool 时失败
-    write_plugin_config(root, api_base, token_pool=250)  # 当前已发 200（U1 100 + U2 100）
+    # 4b. token 池上限：按【累计发放】计，发出去就永久占用
+    # 此前已累计发放 200（U1 100 + U2 100）
+    write_plugin_config(root, api_base, token_pool=250)
     replies = await send(plugins, sender, group_event('m4b', '发放token U1 100', user='OWNER1'))
     text = joined(replies)
     assert '发放失败' in text and 'token 池上限 250' in text, replies
-    assert '已发放 200' in text and '剩余可发 50' in text, replies
+    assert '累计已发 200' in text and '剩余可发 50' in text, replies
     replies = await send(plugins, sender, direct_event('m4c', '我的token', user='U1'))
     assert '余额：**100**' in replies[0], replies  # 失败不改变余额
     # 刚好填满可以
     replies = await send(plugins, sender, group_event('m4d', '发放token U2 50', user='OWNER1'))
     assert '发放 50 token' in joined(replies), replies
     help_text = joined(await send(plugins, sender, group_event('m4e', '画帮助', user='U2')))
-    assert 'token 池：已发放 250 / 上限 250，剩余可发 0' in help_text, help_text
+    assert 'token 池：累计已发 250 / 上限 250，剩余可发 0' in help_text, help_text
     # 设置余额（调高）同样受限
     replies = await send(plugins, sender, group_event('m4f', '设置token U1 300', user='OWNER1'))
     assert '发放失败' in joined(replies), replies
-    # 扣掉一些就能再发
-    await send(plugins, sender, group_event('m4g', '扣除token U2 50', user='OWNER1'))
-    replies = await send(plugins, sender, group_event('m4h', '发放token U2 50', user='OWNER1'))
+    # 关键：用户花掉 token、管理员扣除，都不会让池子回血
+    replies = await send(plugins, sender, group_event('m4g', '画 一只猫', user='U1'))
+    assert '![img #1024px #1024px](https://img.example.com/cat.png)' in joined(replies), replies
+    replies = await send(plugins, sender, direct_event('m4g2', '我的token', user='U1'))
+    assert '余额：**80**' in replies[0], replies  # 用户余额减少
+    replies = await send(plugins, sender, group_event('m4h', '发放token U2 1', user='OWNER1'))
+    assert '发放失败' in joined(replies), f'用户消费后池子不应回血，实际: {replies}'
+    await send(plugins, sender, group_event('m4i', '扣除token U2 50', user='OWNER1'))
+    replies = await send(plugins, sender, group_event('m4j', '发放token U2 1', user='OWNER1'))
+    assert '发放失败' in joined(replies), f'扣除后池子也不应回血，实际: {replies}'
+    assert '累计已发 250' in joined(replies), replies
+    # 调高 token_pool 之后又能发了
+    write_plugin_config(root, api_base, token_pool=300)
+    replies = await send(plugins, sender, group_event('m4k', '发放token U2 50', user='OWNER1'))
     assert '发放 50 token' in joined(replies), replies
-    write_plugin_config(root, api_base)  # 恢复 5000
-    # 回到 U1=100 的初始状态
-    await send(plugins, sender, group_event('m4i', '设置token U1 100', user='OWNER1'))
-    await send(plugins, sender, group_event('m4j', '设置token U2 0', user='OWNER1'))
+    # 恢复默认配置与余额
+    write_plugin_config(root, api_base)
+    await send(plugins, sender, group_event('m4l', '设置token U1 100', user='OWNER1'))
+    await send(plugins, sender, group_event('m4m', '设置token U2 0', user='OWNER1'))
 
     # 5. 生图成功：先回「正在出图」，再用 Markdown 图片发结果
     SERVER_STATE['mode'] = 'ok'
@@ -363,6 +375,7 @@ async def check(root, api_base):
     status = await tokens_module.pool_status(1000)
     assert status['limit'] == 1000 and status['unlimited'] is False, status
     assert status['total'] >= 0 and status['room'] == 1000 - status['total'], status
+    assert 'balance_total' in status, status
     unlimited = await tokens_module.pool_status(0)
     assert unlimited['unlimited'] is True and unlimited['room'] == 0, unlimited
 

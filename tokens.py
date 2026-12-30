@@ -121,8 +121,24 @@ def _ensure(state, aliases, appid='', name=''):
     return key, record
 
 
+def _sum_granted(users):
+    """所有账户累计发放量之和。
+
+    token 池按这个口径走：发出去多少就永久占用多少，
+    用户把 token 花掉、生图失败退还、管理员扣除都不会让它回血。
+    """
+    total = 0
+    for record in users.values():
+        if isinstance(record, dict):
+            try:
+                total += int(record.get('granted') or 0)
+            except (TypeError, ValueError):
+                continue
+    return total
+
+
 def _sum_balances(users):
-    """所有账户当前余额之和，即「已发放但还没花掉」的 token。"""
+    """所有账户当前余额之和（只在面板展示用，不参与池子上限判断）。"""
     total = 0
     for record in users.values():
         if isinstance(record, dict):
@@ -174,8 +190,8 @@ async def _mutate(aliases, mutate, *, appid='', name=''):
         state = await _load(STATE_FILE, _blank_state)
         users = _accounts(state)
         key, record = _ensure(state, aliases, appid=appid, name=name)
-        before = record['balance']
-        total = _sum_balances(users)
+        before = record['granted']
+        total = _sum_granted(users)
         ok, entry = mutate(record, total)
         if not ok:
             return False, record['balance'], dict(record), (entry if isinstance(entry, dict) else {})
@@ -183,7 +199,7 @@ async def _mutate(aliases, mutate, *, appid='', name=''):
         await _save(STATE_FILE, state)
         if entry:
             await _write_ledger({'ts': _now(), 'key': key, **entry})
-        return True, record['balance'], dict(record), {'total': total - before + record['balance']}
+        return True, record['balance'], dict(record), {'total': total - before + record['granted']}
 
 
 async def balance(aliases):
@@ -308,15 +324,22 @@ async def history(aliases, limit=10):
 
 
 async def pool_status(pool=0):
-    """token 池用量：已发放余额之和、上限、剩余可发放。"""
+    """token 池用量。
+
+    total 是累计发放量（池子口径，只增不减）；
+    balance_total 是用户手上还没花掉的余额合计，仅供参考。
+    """
     async with _lock:
         state = await _load(STATE_FILE, _blank_state)
-        total = _sum_balances(_accounts(state))
+        users = _accounts(state)
+        total = _sum_granted(users)
+        balance_total = _sum_balances(users)
     pool = max(0, int(pool or 0))
     return {
         'limit': pool,
         'total': total,
         'room': max(0, pool - total) if pool else 0,
+        'balance_total': balance_total,
         'unlimited': pool <= 0,
     }
 

@@ -62,6 +62,7 @@ async def list_accounts(request):
             'pool_total': pool['total'],
             'pool_room': pool['room'],
             'pool_unlimited': pool['unlimited'],
+            'balance_total': pool['balance_total'],
             'api_configured': bool(settings['api_key']),
             'group_whitelist': settings['group_whitelist'],
             'user_whitelist': settings['user_whitelist'],
@@ -101,8 +102,9 @@ async def change_tokens(request):
         )
     if not ok and info.get('reason') == 'pool_exceeded':
         return _error(
-            f'token 池上限 {info["limit"]}，已发放 {info["total"]}，剩余可发 {info["room"]}，'
-            f'本次需要 {info["amount"]}。可在 data/config.yaml 调高 token_pool。'
+            f'token 池上限 {info["limit"]}，累计已发 {info["total"]}，剩余可发 {info["room"]}，'
+            f'本次需要 {info["amount"]}。池子按累计发放计，消费/扣除都不恢复；'
+            f'可在 data/config.yaml 调高 token_pool。'
         )
     return web.json_response({'success': True, 'balance': balance, 'account': record})
 

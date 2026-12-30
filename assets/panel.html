@@ -77,11 +77,11 @@
 <body>
   <h1>🎨 生图 token 管理</h1>
   <div class="hint">在这里给用户发放、扣除或设置 token。数据来自插件目录的 data/tokens.json 与 data/ledger.json。
-    发放总量受 <code>token_pool</code> 限制，超过就会失败并提示。</div>
+    发放总量受 <code>token_pool</code> 限制（按累计发放计，用户消费或扣除都不恢复额度），超过就会失败并提示。</div>
 
   <div class="cards">
     <div class="card"><div class="label">每张图消耗</div><div class="value" id="cost">-</div></div>
-    <div class="card"><div class="label">token 池（已发 / 上限）</div><div class="value" id="pool">-</div></div>
+    <div class="card"><div class="label">token 池（累计已发 / 上限）</div><div class="value" id="pool">-</div></div>
     <div class="card"><div class="label">剩余可发放</div><div class="value" id="room">-</div></div>
     <div class="card"><div class="label">账户数量</div><div class="value" id="count">-</div></div>
     <div class="card"><div class="label">接口密钥</div><div class="value" id="api">-</div></div>
@@ -184,8 +184,9 @@ async function load() {
     accounts = data.accounts || [];
     $('cost').textContent = data.cost_per_image + ' token';
     $('pool').textContent = data.pool_unlimited
-      ? '不限制（已发 ' + data.pool_total + '）'
+      ? '不限制（累计已发 ' + data.pool_total + '）'
       : data.pool_total + ' / ' + data.token_pool;
+    $('pool').title = '用户手上未消费的余额合计：' + (data.balance_total ?? 0) + ' token';
     $('room').textContent = data.pool_unlimited ? '不限制' : data.pool_room + ' token';
     $('api').textContent = data.api_configured ? '已配置' : '未配置';
     $('gw').textContent = (data.group_whitelist || []).length ? (data.group_whitelist.length + ' 个') : '不限制';
