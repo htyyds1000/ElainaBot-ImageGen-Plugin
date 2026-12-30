@@ -38,13 +38,14 @@ PNG_BYTES = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 )
 
-SERVER_STATE = {'mode': 'ok', 'calls': 0, 'prompts': []}
+SERVER_STATE = {'mode': 'ok', 'calls': 0, 'prompts': [], 'payloads': []}
 
 
 async def image_endpoint(request):
     body = await request.json()
     SERVER_STATE['calls'] += 1
     SERVER_STATE['prompts'].append(body.get('prompt'))
+    SERVER_STATE['payloads'].append(body)
     mode = SERVER_STATE['mode']
     if mode == 'error':
         return web.json_response({'error': {'message': '上游余额不足', 'type': 'insufficient_quota'}}, status=402)
@@ -114,7 +115,6 @@ def write_plugin_config(root, api_base, **overrides):
         'api_key': 'sk-test',
         'model': 'gpt-image-2',
         'size': '1024x1024',
-        'response_format': 'url',
         'timeout': 5,
         'cost_per_image': 20,
         'require_space': True,
@@ -177,6 +177,9 @@ async def check(root, api_base):
     assert image_kwargs.get('msg_type') == 2, image_kwargs
     assert image_kwargs.get('force_verify_image_resource') is True, image_kwargs
     assert SERVER_STATE['prompts'][-1] == '一只戴着围巾的橘猫', SERVER_STATE['prompts']
+    # 请求体里不再带 response_format，返回什么就按什么解析
+    assert 'response_format' not in SERVER_STATE['payloads'][-1], SERVER_STATE['payloads'][-1]
+    assert SERVER_STATE['payloads'][-1]['size'] == '1024x1024', SERVER_STATE['payloads'][-1]
 
     # 6. 接口报错：退还 token
     SERVER_STATE['mode'] = 'error'
@@ -211,7 +214,6 @@ async def check(root, api_base):
     assert replies and '余额：**80**' in replies[0], replies
 
     # 11. b64_json 走图床失败路径 → 不扣费
-    write_plugin_config(root, api_base, response_format='b64_json')
     SERVER_STATE['mode'] = 'b64'
     replies = await send(plugins, sender, group_event('m11', '画 一张白纸'))
     text = joined(replies)
@@ -310,7 +312,26 @@ async def check(root, api_base):
     assert any(item['prompt'] == '一只戴着围巾的橘猫' for item in records), records
     assert all(item['ts'] and item['user_key'] for item in records), records
 
-    # 21. 面板：两个页面都注册、HTML 可读，生图记录接口能查到数据
+    # 21. 响应解析：几种常见的返回结构都能取到图
+    import plugins.image_gen.api as api_module
+
+    pick = api_module._pick_image
+    assert pick({'data': [{'url': 'https://a/1.png'}]}) == ('https://a/1.png', '')
+    assert pick({'data': [{'b64_json': 'QUJD'}]}) == ('', 'QUJD')
+    assert pick({'data': {'url': 'https://a/2.png'}}) == ('https://a/2.png', '')
+    assert pick({'images': ['https://a/3.png']}) == ('https://a/3.png', '')
+    assert pick({'data': [{'image': {'url': 'https://a/4.png'}}]}) == ('https://a/4.png', '')
+    assert pick({'data': [{'image_base64': 'REVG'}]}) == ('', 'REVG')
+    assert api_module.decode_b64('data:image/png;base64,QUJD') == b'ABC'
+    for bad in ({'data': []}, {'foo': 1}, {'data': [{'nope': 1}]}):
+        try:
+            pick(bad)
+        except api_module.ImageError:
+            pass
+        else:
+            raise AssertionError(f'应该解析失败: {bad}')
+
+    # 22. 面板：两个页面都注册、HTML 可读，生图记录接口能查到数据
     from core.plugin.web_pages import get_page_html, get_pages
 
     keys = {page['key'] for page in get_pages()}
@@ -325,7 +346,7 @@ async def check(root, api_base):
     total, found = await gallery_module.search(limit=10, keyword='橘猫')
     assert total >= 1 and found[0]['url'], (total, found)
 
-    # 22. 帮助与裸 token 查询
+    # 23. 帮助与裸 token 查询
     replies = await send(plugins, sender, group_event('m21', '画帮助'))
     assert replies and 'AI 生图' in replies[0], replies
     replies = await send(plugins, sender, group_event('m22', '生图帮助'))

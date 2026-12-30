@@ -24,8 +24,9 @@
 - **双入口**：聊天指令 + Web 面板「生图 token」页（列表、发放 / 扣除 / 设置、流水）。
 - **跟随机器人消息样式**：默认 Markdown 下发可点击蓝字指令、群聊 @ 触发者、常用指令带快捷按钮；
   `message.use_markdown: false` 时自动降级成纯文本 `@昵称` + 图片链接。
-- **OpenAI 兼容接口**：`/v1/images/generations`，填 `api_base` / `api_key` / `model` 即可换服务商；
-  返回 `url` 直接回链接，返回 `b64_json` 时自动走图床模块转成链接。
+- **OpenAI 兼容接口**：`/v1/images/generations`，填 `api_base` / `api_key` / `model` 即可换服务商。
+  请求里不带 `response_format`，**接口返回什么就按什么解析**：`url` 直接用，`b64_json` 解码后走图床
+  或 QQ 素材转成链接；`data` / `result` / `images` / `output` 数组或对象、再嵌一层都认得。
 
 ## 安装
 
@@ -60,7 +61,6 @@ api_base: https://api.xyjun.fun/v1/images/generations
 api_key: sk-你的密钥
 model: gpt-image-2
 size: 1024x1024
-response_format: url
 timeout: 240            # 4 分钟超时
 cost_per_image: 20      # 每张图消耗的 token
 require_space: true     # 只接受「画 描述词」，false 时「画描述词」也生效
@@ -76,7 +76,7 @@ estimate_seconds: 45    # 「正在出图」提示里显示的预计耗时（秒
 ```
 
 > `data/` 里有密钥、token 余额、流水和生图记录，已被 `.gitignore` 排除，不要提交。
-> `size`、`response_format`、`require_space` 在面板配置页是下拉框（`config.options.yaml`）。
+> `size`、`require_space` 在面板配置页是下拉框（`config.options.yaml`）。
 
 ## 指令
 
@@ -170,6 +170,8 @@ QQ 平台的**群成员 OpenID 与单聊 OpenID 不通用**，所以账户按下
 - **Markdown 图片与兜底**：结果消息用 `msg_type=2` 发 `![img #1024px #1024px](链接)`，并带
   `force_verify_image_resource=True`，图片转存校验不通过就不发，转而回一条链接文本，
   保证用户总能拿到图。
+- **返回结构自适应**：`api.py` 的 `_pick_image` 递归找第一张图，`url` / `image_url` /
+  `b64_json` / `base64` 等常见字段名都认，取不到才报错，不写死某一家网关的返回格式。
 
 ## 离线验收
 

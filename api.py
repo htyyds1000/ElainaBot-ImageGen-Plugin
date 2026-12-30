@@ -30,34 +30,94 @@ def _error_text(payload, status):
     return f'HTTP {status}'
 
 
-def _pick_image(payload):
-    """从响应里取第一张图：返回 (url, b64_json)。"""
+# 请求里不再带 response_format，接口返回什么就按什么解析。
+_URL_KEYS = ('url', 'image_url', 'imageUrl', 'img_url', 'image', 'uri', 'link')
+_B64_KEYS = ('b64_json', 'b64', 'base64', 'image_base64', 'imageBase64', 'b64_data')
+
+# 顶层可能承载图片列表的键，按优先级尝试。
+_LIST_KEYS = ('data', 'result', 'results', 'images', 'output', 'outputs', 'artifacts')
+
+
+def _first_item(payload):
+    """从常见的响应结构里找出「第一张图」那一项。"""
+    for key in _LIST_KEYS:
+        value = payload.get(key)
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, list) and value:
+            return value[0]
+    return None
+
+
+def _text_of(value):
+    return value.strip() if isinstance(value, str) else ''
+
+
+def _from_dict(item):
+    """直接从一个 dict 里读 url / b64_json。"""
+    for key in _URL_KEYS:
+        url = _text_of(item.get(key))
+        if url.startswith(('http://', 'https://')):
+            return url, ''
+    for key in _B64_KEYS:
+        b64 = _text_of(item.get(key))
+        if b64:
+            return '', b64
+    return None
+
+
+def _as_string_item(text):
+    text = str(text or '').strip()
+    if text.startswith(('http://', 'https://')):
+        return text, ''
+    if len(text) > 128:  # 一长串就是 base64
+        return '', text
+    return None
+
+
+def _pick_image(payload, depth=0):
+    """从响应里取第一张图：返回 (url, b64_json)，两者取其一。
+
+    不依赖 response_format，接口返回 url 还是 b64_json 都能取到；
+    常见结构（data/result/images/output 数组或对象、嵌套一层）都会尝试。
+    """
     if not isinstance(payload, dict):
         raise ImageError('接口返回格式异常')
-    items = payload.get('data')
-    if isinstance(items, dict):
-        items = [items]
-    if not isinstance(items, list) or not items:
-        for key in ('result', 'images', 'output'):
-            value = payload.get(key)
-            if isinstance(value, dict):
-                items = [value]
-                break
-            if isinstance(value, list) and value:
-                items = value
-                break
-    if not isinstance(items, list) or not items:
-        raise ImageError('接口没有返回图片数据')
-    first = items[0]
-    if not isinstance(first, dict):
+    found = _from_dict(payload)
+    if found:
+        return found
+    item = _first_item(payload)
+    if isinstance(item, str):
+        found = _as_string_item(item)
+        if found:
+            return found
         raise ImageError('接口返回的图片数据无法解析')
-    url = first.get('url') or first.get('image_url') or first.get('imageUrl') or ''
-    if isinstance(url, str) and url.startswith(('http://', 'https://')):
-        return url.strip(), ''
-    b64 = first.get('b64_json') or first.get('b64') or ''
-    if isinstance(b64, str) and b64:
-        return '', b64
-    raise ImageError('接口返回里没有 url 或 b64_json')
+    if depth >= 4:
+        raise ImageError('接口返回里没有可用的 url 或 b64_json')
+    if isinstance(item, dict):
+        found = _from_dict(item)
+        if found:
+            return found
+    values = []
+    if isinstance(item, dict):
+        values.extend(item.values())
+    values.extend(value for key, value in payload.items() if key not in _LIST_KEYS)
+    for value in values:
+        if isinstance(value, str):
+            found = _as_string_item(value)
+            if found:
+                return found
+        elif isinstance(value, dict):
+            try:
+                return _pick_image(value, depth + 1)
+            except ImageError:
+                continue
+        elif isinstance(value, list) and value:
+            try:
+                return _pick_image({'data': value}, depth + 1)
+            except ImageError:
+                continue
+    raise ImageError('接口返回里没有可用的 url 或 b64_json')
 
 
 async def generate(prompt, settings):
@@ -74,7 +134,6 @@ async def generate(prompt, settings):
         'prompt': prompt,
         'size': settings.get('size'),
         'n': 1,
-        'response_format': 'b64_json' if settings.get('response_format') == 'b64_json' else 'url',
     }
     headers = {
         'Content-Type': 'application/json',
