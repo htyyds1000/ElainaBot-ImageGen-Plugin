@@ -106,6 +106,34 @@ max_prompt_length: 1000
 | `POST` | `/api/ext/image_gen/tokens` | 发放 / 扣除 / 设置余额 |
 | `GET` | `/api/ext/image_gen/ledger?key=...` | 某个账户的流水 |
 
+## 排错
+
+**`cannot import name 'config' from 'plugins.xxx.commands'`**
+
+插件目录当时**不完整**（缺 `main.py` 时框架会退化成「逐个 .py 文件加载」，此时再缺 `config.py`
+就是这条报错）。多半是 zip 解压/上传被截断，或者解压到一半就被面板加载了。
+
+```bash
+cd 你的ElainaBot_v2/plugins/<插件目录>
+ls -1
+```
+
+应当看到这些文件：`main.py` `commands.py` `config.py` `api.py` `tokens.py` `perms.py`
+`reply.py` `hooks.py` `panel.py` `config.options.yaml` `assets/panel.html` `__init__.py`。
+
+补齐后到面板「插件」里关掉再打开（或重启框架）即可。推荐直接用 git 克隆，避免漏文件；
+目录名也建议用 `image_gen` 而不是 zip 带来的 `ElainaBot-ImageGen-Plugin-main`
+（面板里显示的名字就是目录名）：
+
+```bash
+cd 你的ElainaBot_v2/plugins
+rm -rf ElainaBot-ImageGen-Plugin-main
+git clone https://github.com/htyyds1000/ElainaBot-ImageGen-Plugin.git image_gen
+```
+
+加载成功后，面板「插件」里应显示 **8 个处理器**，另有 1 个 `before_event` 钩子、
+1 个「生图 token」页面和 3 个 `/api/ext/image_gen/` 接口。
+
 ## 关于身份（重要）
 
 QQ 平台的**群成员 OpenID 与单聊 OpenID 不通用**，所以账户按下面的别名归档：

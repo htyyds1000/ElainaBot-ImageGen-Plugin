@@ -8,7 +8,13 @@ from core.message.event import MESSAGE_TYPES
 from core.plugin.context import ctx
 from core.plugin.decorators import handler
 
-from . import api, config, perms, reply, tokens
+try:
+    from . import api, config, perms, reply, tokens
+except ImportError as exc:  # 半截解压/拷贝时，缺文件会报成「cannot import name 'config'」
+    raise RuntimeError(
+        '插件文件不完整或加载方式不对（缺少 api.py / config.py 等文件）。'
+        '请确认目录里有 main.py / config.py 等全部文件，建议直接 git clone 整个仓库再启用。'
+    ) from exc
 
 _ACTIONS = {
     '发放': 'grant',

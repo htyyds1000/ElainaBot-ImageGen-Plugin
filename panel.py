@@ -6,7 +6,13 @@ from core.plugin.context import ctx
 from core.plugin.decorators import on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page
 
-from . import config, tokens
+try:
+    from . import config, tokens
+except ImportError as exc:  # 半截解压/拷贝时，缺文件会报成「cannot import name 'config'」
+    raise RuntimeError(
+        '插件文件不完整或加载方式不对（缺少 config.py / tokens.py 等文件）。'
+        '请确认目录里有 main.py / config.py 等全部文件，建议直接 git clone 整个仓库再启用。'
+    ) from exc
 
 PAGE_KEY = 'image-gen-tokens'
 
