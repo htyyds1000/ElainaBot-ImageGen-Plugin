@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>生图 token 管理</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --panel: #f6f7f9;
+    --border: #e2e5ea;
+    --text: #1f2329;
+    --muted: #7a8394;
+    --accent: #3b82f6;
+    --danger: #e5484d;
+    --ok: #16a34a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181d;
+      --panel: #1e2127;
+      --border: #2c3038;
+      --text: #e6e8ec;
+      --muted: #8b93a1;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  .hint { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    min-width: 130px;
+  }
+  .card .label { color: var(--muted); font-size: 12px; }
+  .card .value { font-size: 16px; font-weight: 600; margin-top: 2px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  input, select, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  td.key { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .row-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .row-actions input { width: 82px; }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  #message { min-height: 20px; font-size: 13px; margin-bottom: 10px; }
+  #message.ok { color: var(--ok); }
+  #message.err { color: var(--danger); }
+  #ledger { margin-top: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: none; }
+  #ledger h2 { font-size: 14px; margin: 0 0 8px; }
+  #ledger ul { margin: 0; padding-left: 18px; }
+  #ledger li { font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>🎨 生图 token 管理</h1>
+  <div class="hint">在这里给用户发放、扣除或设置 token。数据来自插件目录的 data/tokens.json 与 data/ledger.json。</div>
+
+  <div class="cards">
+    <div class="card"><div class="label">每张图消耗</div><div class="value" id="cost">-</div></div>
+    <div class="card"><div class="label">账户数量</div><div class="value" id="count">-</div></div>
+    <div class="card"><div class="label">接口密钥</div><div class="value" id="api">-</div></div>
+    <div class="card"><div class="label">群白名单</div><div class="value" id="gw">-</div></div>
+    <div class="card"><div class="label">用户白名单</div><div class="value" id="uw">-</div></div>
+  </div>
+
+  <div class="toolbar">
+    <input id="filter" placeholder="按昵称 / key / 别名筛选" style="flex:1;min-width:200px">
+    <button class="primary" id="refresh">刷新</button>
+  </div>
+
+  <div id="message"></div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>用户</th>
+        <th>账户 key</th>
+        <th>余额</th>
+        <th>获得</th>
+        <th>消耗</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="empty" id="empty" style="display:none">还没有任何 token 账户。</div>
+
+  <div id="ledger">
+    <h2 id="ledger-title">流水</h2>
+    <ul id="ledger-list"></ul>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let accounts = [];
+
+function say(text, kind) {
+  const box = $('message');
+  box.textContent = text || '';
+  box.className = kind || '';
+  if (text) setTimeout(() => { if (box.textContent === text) { box.textContent = ''; box.className = ''; } }, 6000);
+}
+
+async function api(path, options) {
+  const response = await fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}));
+  let data = {};
+  try { data = await response.json(); } catch (e) { /* 非 JSON */ }
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || ('请求失败 HTTP ' + response.status));
+  }
+  return data;
+}
+
+function esc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function stamp(seconds) {
+  if (!seconds) return '';
+  const d = new Date(seconds * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function render() {
+  const keyword = $('filter').value.trim().toLowerCase();
+  const list = accounts.filter((item) => {
+    if (!keyword) return true;
+    return [item.name, item.key, (item.aliases || []).join(' ')].join(' ').toLowerCase().includes(keyword);
+  });
+  $('rows').innerHTML = list.map((item) => `
+    <tr>
+      <td>${esc(item.name) || '<span style="color:var(--muted)">未命名</span>'}</td>
+      <td class="key">${esc(item.key)}</td>
+      <td class="num"><strong>${esc(item.balance)}</strong></td>
+      <td class="num">${esc(item.granted)}</td>
+      <td class="num">${esc(item.used)}</td>
+      <td>
+        <div class="row-actions">
+          <input type="number" min="0" placeholder="数量" data-amount="${esc(item.key)}">
+          <button data-act="grant" data-key="${esc(item.key)}">发放</button>
+          <button data-act="deduct" data-key="${esc(item.key)}" class="danger">扣除</button>
+          <button data-act="set" data-key="${esc(item.key)}">设为</button>
+          <button data-act="ledger" data-key="${esc(item.key)}">流水</button>
+        </div>
+      </td>
+    </tr>
+  `).join('');
+  $('empty').style.display = accounts.length ? 'none' : 'block';
+  $('count').textContent = String(accounts.length);
+}
+
+async function load() {
+  try {
+    const data = await api('/api/ext/image_gen/tokens');
+    accounts = data.accounts || [];
+    $('cost').textContent = data.cost_per_image + ' token';
+    $('api').textContent = data.api_configured ? '已配置' : '未配置';
+    $('gw').textContent = (data.group_whitelist || []).length ? (data.group_whitelist.length + ' 个') : '不限制';
+    $('uw').textContent = (data.user_whitelist || []).length ? (data.user_whitelist.length + ' 个') : '不限制';
+    render();
+  } catch (error) {
+    say(error.message, 'err');
+  }
+}
+
+async function change(key, action, amount) {
+  try {
+    const data = await api('/api/ext/image_gen/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, action, amount }),
+    });
+    const label = { grant: '已发放', deduct: '已扣除', set: '已设为' }[action] || '已更新';
+    say(`${label}，当前余额 ${data.balance}`, 'ok');
+    await load();
+  } catch (error) {
+    say(error.message, 'err');
+  }
+}
+
+async function showLedger(key) {
+  try {
+    const data = await api('/api/ext/image_gen/ledger?key=' + encodeURIComponent(key) + '&limit=20');
+    const records = data.records || [];
+    $('ledger-title').textContent = '流水：' + key;
+    $('ledger-list').innerHTML = records.length
+      ? records.map((entry) => {
+          const names = { grant: '发放', consume: '生图', refund: '退还', deduct: '扣除', set: '设置' };
+          const amount = Number(entry.amount || 0);
+          const sign = amount > 0 ? '+' : '';
+          return `<li>${stamp(entry.ts)} ${esc(names[entry.type] || entry.type)} ${sign}${amount} → 余额 ${esc(entry.balance)}${entry.by ? '（' + esc(entry.by) + '）' : ''}</li>`;
+        }).join('')
+      : '<li>暂无流水</li>';
+    $('ledger').style.display = 'block';
+  } catch (error) {
+    say(error.message, 'err');
+  }
+}
+
+$('rows').addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  const key = button.dataset.key;
+  const action = button.dataset.act;
+  if (action === 'ledger') { showLedger(key); return; }
+  const input = document.querySelector(`input[data-amount="${CSS.escape(key)}"]`);
+  const amount = Number(input && input.value);
+  if (!input || input.value === '' || !Number.isInteger(amount) || amount < 0) {
+    say('请先填写一个非负整数数量', 'err');
+    return;
+  }
+  change(key, action, amount);
+});
+
+$('refresh').addEventListener('click', load);
+$('filter').addEventListener('input', render);
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,89 @@
+"""Web 面板：生图 token 管理页与接口。"""
+
+from aiohttp import web
+
+from core.plugin.context import ctx
+from core.plugin.decorators import on_unload
+from core.plugin.web_pages import register_page, register_route, unregister_page
+
+from . import config, tokens
+
+PAGE_KEY = 'image-gen-tokens'
+
+
+def _error(message, status=400):
+    return web.json_response({'success': False, 'error': message}, status=status)
+
+
+register_page(
+    key=PAGE_KEY,
+    label='生图 token',
+    source='plugin',
+    source_name='image_gen',
+    html_file=ctx.get_resource_path('assets/panel.html'),
+    icon='image',
+)
+
+
+@on_unload
+def cleanup_page():
+    unregister_page(PAGE_KEY)
+
+
+@register_route('GET', '/api/ext/image_gen/tokens')
+async def list_accounts(request):
+    settings = config.current()
+    accounts = await tokens.list_accounts(limit=500)
+    return web.json_response(
+        {
+            'success': True,
+            'accounts': accounts,
+            'cost_per_image': settings['cost_per_image'],
+            'api_configured': bool(settings['api_key']),
+            'group_whitelist': settings['group_whitelist'],
+            'user_whitelist': settings['user_whitelist'],
+        }
+    )
+
+
+@register_route('POST', '/api/ext/image_gen/tokens')
+async def change_tokens(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _error('请求体不是合法 JSON')
+    if not isinstance(body, dict):
+        return _error('请求体格式错误')
+    key = str(body.get('key') or '').strip()
+    if not key:
+        return _error('缺少账户 key')
+    action = str(body.get('action') or 'grant').strip().lower()
+    if action not in ('grant', 'deduct', 'set'):
+        return _error('action 只能是 grant / deduct / set')
+    try:
+        amount = int(body.get('amount'))
+    except (TypeError, ValueError):
+        return _error('数量必须是整数')
+    if amount < 0:
+        return _error('数量不能为负数')
+    name = str(body.get('name') or '').strip()
+    if action == 'grant':
+        _, balance, record = await tokens.grant([key], amount, by='面板', note='面板操作', name=name)
+    elif action == 'deduct':
+        _, balance, record = await tokens.deduct([key], amount, by='面板', note='面板操作', name=name)
+    else:
+        _, balance, record = await tokens.set_balance([key], amount, by='面板', note='面板操作', name=name)
+    return web.json_response({'success': True, 'balance': balance, 'account': record})
+
+
+@register_route('GET', '/api/ext/image_gen/ledger')
+async def ledger(request):
+    key = str(request.query.get('key') or '').strip()
+    if not key:
+        return _error('缺少 key 参数')
+    try:
+        limit = max(1, min(100, int(request.query.get('limit') or 20)))
+    except ValueError:
+        limit = 20
+    records = await tokens.history([key], limit=limit)
+    return web.json_response({'success': True, 'records': records})

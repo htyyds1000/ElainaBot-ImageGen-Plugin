@@ -1,0 +1,16 @@
+# 插件运行时数据：含接口密钥、token 余额与流水，绝不入库
+plugins/*/data/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

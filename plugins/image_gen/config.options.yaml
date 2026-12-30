@@ -1,0 +1,31 @@
+config.yaml:
+  size:
+    label: 图片尺寸
+    help: 传给生图接口的 size 参数，需接口支持该尺寸。
+    default: 1024x1024
+    options:
+      - {label: 方形 1024x1024, value: 1024x1024}
+      - {label: 竖图 1024x1536, value: 1024x1536}
+      - {label: 横图 1536x1024, value: 1536x1024}
+  response_format:
+    label: 返回格式
+    help: url 直接返回图片链接；b64_json 需要图床模块转成链接。
+    default: url
+    options:
+      - {label: 图片链接, value: url}
+      - {label: base64 数据, value: b64_json}
+  require_space:
+    label: 指令是否需要空格
+    help: 开启后只有「画 描述词」生效，「画描述词」不触发。
+    default: true
+    options:
+      - {label: 需要空格（画 一只猫）, value: true}
+      - {label: 不需要空格（画一只猫）, value: false}
+  reply_with_image:
+    label: 额外发送图片
+    help: 开启后除图片链接外，再把图片本身发到会话里。
+    default: false
+    options:
+      - {label: 只回链接, value: false}
+      - {label: 还发图片, value: true}
+  model: [gpt-image-2]
