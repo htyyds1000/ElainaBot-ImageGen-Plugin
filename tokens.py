@@ -121,6 +121,34 @@ def _ensure(state, aliases, appid='', name=''):
     return key, record
 
 
+def _sum_balances(users):
+    """所有账户当前余额之和，即「已发放但还没花掉」的 token。"""
+    total = 0
+    for record in users.values():
+        if isinstance(record, dict):
+            try:
+                total += int(record.get('balance') or 0)
+            except (TypeError, ValueError):
+                continue
+    return total
+
+
+def _pool_info(pool, total, amount):
+    """pool<=0 表示不限；返回 None 表示可以发放，否则返回超限说明。"""
+    pool = int(pool or 0)
+    if pool <= 0:
+        return None
+    if total + amount <= pool:
+        return None
+    return {
+        'reason': 'pool_exceeded',
+        'limit': pool,
+        'total': total,
+        'room': max(0, pool - total),
+        'amount': amount,
+    }
+
+
 async def _write_ledger(entry):
     ledger = await _load(LEDGER_FILE, _blank_ledger)
     records = ledger.get('records')
@@ -134,21 +162,28 @@ async def _write_ledger(entry):
 
 
 async def _mutate(aliases, mutate, *, appid='', name=''):
-    """在锁内修改账户。mutate(record) 返回 (是否生效, 流水内容|None)。"""
+    """在锁内修改账户。
+
+    mutate(record, total) 返回 (是否生效, 流水内容或失败原因)。
+    返回 (是否生效, 当前余额, 账户快照, 附加信息)。
+    """
     aliases = [str(alias) for alias in aliases if str(alias or '').strip()]
     if not aliases:
-        return False, 0, {}
+        return False, 0, {}, {}
     async with _lock:
         state = await _load(STATE_FILE, _blank_state)
+        users = _accounts(state)
         key, record = _ensure(state, aliases, appid=appid, name=name)
-        ok, entry = mutate(record)
+        before = record['balance']
+        total = _sum_balances(users)
+        ok, entry = mutate(record, total)
         if not ok:
-            return False, record['balance'], dict(record)
+            return False, record['balance'], dict(record), (entry if isinstance(entry, dict) else {})
         record['updated_at'] = _now()
         await _save(STATE_FILE, state)
         if entry:
             await _write_ledger({'ts': _now(), 'key': key, **entry})
-        return True, record['balance'], dict(record)
+        return True, record['balance'], dict(record), {'total': total - before + record['balance']}
 
 
 async def balance(aliases):
@@ -173,11 +208,14 @@ async def balance(aliases):
         }
 
 
-async def grant(aliases, amount, *, by='', note='', appid='', name=''):
-    """发放 token。"""
+async def grant(aliases, amount, *, by='', note='', appid='', name='', pool=0):
+    """发放 token。总量超过 pool（>0 时生效）直接失败，返回的附加信息里带超限说明。"""
     amount = max(0, int(amount))
 
-    def mutate(record):
+    def mutate(record, total):
+        blocked = _pool_info(pool, total, amount)
+        if blocked:
+            return False, blocked
         record['balance'] += amount
         record['granted'] += amount
         entry = {'type': 'grant', 'amount': amount, 'by': by, 'balance': record['balance']}
@@ -192,7 +230,7 @@ async def deduct(aliases, amount, *, by='', note='', appid='', name=''):
     """扣减 token，余额不足时扣到 0。"""
     amount = max(0, int(amount))
 
-    def mutate(record):
+    def mutate(record, total):
         actual = min(record['balance'], amount)
         record['balance'] -= actual
         entry = {'type': 'deduct', 'amount': -actual, 'by': by, 'balance': record['balance']}
@@ -203,12 +241,15 @@ async def deduct(aliases, amount, *, by='', note='', appid='', name=''):
     return await _mutate(aliases, mutate, appid=appid, name=name)
 
 
-async def set_balance(aliases, amount, *, by='', note='', appid='', name=''):
-    """把余额直接设为某个值。"""
+async def set_balance(aliases, amount, *, by='', note='', appid='', name='', pool=0):
+    """把余额直接设为某个值。调高时同样受 pool 限制。"""
     amount = max(0, int(amount))
 
-    def mutate(record):
+    def mutate(record, total):
         delta = amount - record['balance']
+        blocked = _pool_info(pool, total, delta)
+        if blocked:
+            return False, blocked
         record['balance'] = amount
         if delta > 0:
             record['granted'] += delta
@@ -224,7 +265,7 @@ async def reserve(aliases, cost, *, appid='', name=''):
     """生图前预扣，余额不足返回 False。"""
     cost = max(0, int(cost))
 
-    def mutate(record):
+    def mutate(record, total):
         if record['balance'] < cost:
             return False, None
         record['balance'] -= cost
@@ -238,7 +279,7 @@ async def refund(aliases, cost, *, note='', appid='', name=''):
     """生图失败时退还预扣的 token。"""
     cost = max(0, int(cost))
 
-    def mutate(record):
+    def mutate(record, total):
         record['balance'] += cost
         record['used'] = max(0, record['used'] - cost)
         entry = {'type': 'refund', 'amount': cost, 'by': '', 'balance': record['balance']}
@@ -264,6 +305,20 @@ async def history(aliases, limit=10):
     mine = [entry for entry in records if isinstance(entry, dict) and str(entry.get('key')) == str(key)]
     mine.reverse()
     return mine[: max(1, int(limit))]
+
+
+async def pool_status(pool=0):
+    """token 池用量：已发放余额之和、上限、剩余可发放。"""
+    async with _lock:
+        state = await _load(STATE_FILE, _blank_state)
+        total = _sum_balances(_accounts(state))
+    pool = max(0, int(pool or 0))
+    return {
+        'limit': pool,
+        'total': total,
+        'room': max(0, pool - total) if pool else 0,
+        'unlimited': pool <= 0,
+    }
 
 
 async def list_accounts(limit=200):

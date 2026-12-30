@@ -52,11 +52,16 @@ def cleanup_page():
 async def list_accounts(request):
     settings = config.current()
     accounts = await tokens.list_accounts(limit=500)
+    pool = await tokens.pool_status(settings['token_pool'])
     return web.json_response(
         {
             'success': True,
             'accounts': accounts,
             'cost_per_image': settings['cost_per_image'],
+            'token_pool': pool['limit'],
+            'pool_total': pool['total'],
+            'pool_room': pool['room'],
+            'pool_unlimited': pool['unlimited'],
             'api_configured': bool(settings['api_key']),
             'group_whitelist': settings['group_whitelist'],
             'user_whitelist': settings['user_whitelist'],
@@ -85,12 +90,20 @@ async def change_tokens(request):
     if amount < 0:
         return _error('数量不能为负数')
     name = str(body.get('name') or '').strip()
+    pool = config.current()['token_pool']
     if action == 'grant':
-        _, balance, record = await tokens.grant([key], amount, by='面板', note='面板操作', name=name)
+        ok, balance, record, info = await tokens.grant([key], amount, by='面板', note='面板操作', name=name, pool=pool)
     elif action == 'deduct':
-        _, balance, record = await tokens.deduct([key], amount, by='面板', note='面板操作', name=name)
+        ok, balance, record, info = await tokens.deduct([key], amount, by='面板', note='面板操作', name=name)
     else:
-        _, balance, record = await tokens.set_balance([key], amount, by='面板', note='面板操作', name=name)
+        ok, balance, record, info = await tokens.set_balance(
+            [key], amount, by='面板', note='面板操作', name=name, pool=pool
+        )
+    if not ok and info.get('reason') == 'pool_exceeded':
+        return _error(
+            f'token 池上限 {info["limit"]}，已发放 {info["total"]}，剩余可发 {info["room"]}，'
+            f'本次需要 {info["amount"]}。可在 data/config.yaml 调高 token_pool。'
+        )
     return web.json_response({'success': True, 'balance': balance, 'account': record})
 
 

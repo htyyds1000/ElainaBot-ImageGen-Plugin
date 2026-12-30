@@ -117,6 +117,7 @@ def write_plugin_config(root, api_base, **overrides):
         'size': '1024x1024',
         'timeout': 5,
         'cost_per_image': 20,
+        'token_pool': 5000,
         'require_space': True,
         'group_whitelist': [],
         'user_whitelist': [],
@@ -161,6 +162,31 @@ async def check(root, api_base):
     ]
     replies = await send(plugins, sender, group_event('m4', '发放token  <@!U2> 100', user='ADMIN1', mentions=mention))
     assert replies and '发放 100 token' in replies[0], replies
+
+    # 4b. token 池上限：发放会让总额超过 token_pool 时失败
+    write_plugin_config(root, api_base, token_pool=250)  # 当前已发 200（U1 100 + U2 100）
+    replies = await send(plugins, sender, group_event('m4b', '发放token U1 100', user='OWNER1'))
+    text = joined(replies)
+    assert '发放失败' in text and 'token 池上限 250' in text, replies
+    assert '已发放 200' in text and '剩余可发 50' in text, replies
+    replies = await send(plugins, sender, direct_event('m4c', '我的token', user='U1'))
+    assert '余额：**100**' in replies[0], replies  # 失败不改变余额
+    # 刚好填满可以
+    replies = await send(plugins, sender, group_event('m4d', '发放token U2 50', user='OWNER1'))
+    assert '发放 50 token' in joined(replies), replies
+    help_text = joined(await send(plugins, sender, group_event('m4e', '画帮助', user='U2')))
+    assert 'token 池：已发放 250 / 上限 250，剩余可发 0' in help_text, help_text
+    # 设置余额（调高）同样受限
+    replies = await send(plugins, sender, group_event('m4f', '设置token U1 300', user='OWNER1'))
+    assert '发放失败' in joined(replies), replies
+    # 扣掉一些就能再发
+    await send(plugins, sender, group_event('m4g', '扣除token U2 50', user='OWNER1'))
+    replies = await send(plugins, sender, group_event('m4h', '发放token U2 50', user='OWNER1'))
+    assert '发放 50 token' in joined(replies), replies
+    write_plugin_config(root, api_base)  # 恢复 5000
+    # 回到 U1=100 的初始状态
+    await send(plugins, sender, group_event('m4i', '设置token U1 100', user='OWNER1'))
+    await send(plugins, sender, group_event('m4j', '设置token U2 0', user='OWNER1'))
 
     # 5. 生图成功：先回「正在出图」，再用 Markdown 图片发结果
     SERVER_STATE['mode'] = 'ok'
@@ -330,6 +356,15 @@ async def check(root, api_base):
             pass
         else:
             raise AssertionError(f'应该解析失败: {bad}')
+
+    # 21b. token 池用量查询
+    import plugins.image_gen.tokens as tokens_module
+
+    status = await tokens_module.pool_status(1000)
+    assert status['limit'] == 1000 and status['unlimited'] is False, status
+    assert status['total'] >= 0 and status['room'] == 1000 - status['total'], status
+    unlimited = await tokens_module.pool_status(0)
+    assert unlimited['unlimited'] is True and unlimited['room'] == 0, unlimited
 
     # 22. 面板：两个页面都注册、HTML 可读，生图记录接口能查到数据
     from core.plugin.web_pages import get_page_html, get_pages

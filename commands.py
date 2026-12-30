@@ -136,7 +136,10 @@ async def draw_help(event, match):
     markdown = reply.use_markdown(getattr(event, 'appid', ''))
     info = await tokens.balance(perms.identity_aliases(event))
     allowed, reason = perms.allow(event, settings)
+    pool = await tokens.pool_status(settings['token_pool'])
     lines = [_usage(settings, markdown), f'💰 你的 token 余额：**{info["balance"]}**']
+    if not pool['unlimited']:
+        lines.append(f'🏦 token 池：已发放 {pool["total"]} / 上限 {pool["limit"]}，剩余可发 {pool["room"]}')
     if not allowed:
         text = '当前群未加入生图白名单' if reason == 'group' else '你不在生图用户白名单内'
         lines.append(f'🚫 {text}，暂时无法生图')
@@ -184,7 +187,7 @@ async def draw(event, match):
         await reply.send(event, f'⏳ 生成太快了，请 {left} 秒后再试。')
         return
 
-    ok, balance, _ = await tokens.reserve(aliases, cost, appid=appid, name=name)
+    ok, balance, _, _ = await tokens.reserve(aliases, cost, appid=appid, name=name)
     if not ok:
         await reply.send(
             event,
@@ -319,15 +322,28 @@ async def manage_tokens(event, match):
 
     by = _display_name(event) or _clean(event.raw_user_id)
     appid = _clean(event.appid)
+    pool = settings['token_pool']
     if action == 'grant':
-        _, balance, _ = await tokens.grant(aliases, amount, by=by, appid=appid, name=label)
-        await reply.send(event, f'✅ 已给 {label} 发放 {amount} token，当前余额 {balance}。')
+        ok, balance, _, info = await tokens.grant(aliases, amount, by=by, appid=appid, name=label, pool=pool)
+        text = f'✅ 已给 {label} 发放 {amount} token，当前余额 {balance}。'
     elif action == 'deduct':
-        _, balance, _ = await tokens.deduct(aliases, amount, by=by, appid=appid, name=label)
-        await reply.send(event, f'✅ 已扣除 {label} 的 {amount} token，当前余额 {balance}。')
+        ok, balance, _, info = await tokens.deduct(aliases, amount, by=by, appid=appid, name=label)
+        text = f'✅ 已扣除 {label} 的 {amount} token，当前余额 {balance}。'
     else:
-        _, balance, _ = await tokens.set_balance(aliases, amount, by=by, appid=appid, name=label)
-        await reply.send(event, f'✅ 已将 {label} 的 token 余额设为 {balance}。')
+        ok, balance, _, info = await tokens.set_balance(aliases, amount, by=by, appid=appid, name=label, pool=pool)
+        text = f'✅ 已将 {label} 的 token 余额设为 {balance}。'
+    if not ok and info.get('reason') == 'pool_exceeded':
+        await reply.send(
+            event,
+            f'❌ 发放失败：token 池上限 {info["limit"]}，已发放 {info["total"]}，'
+            f'剩余可发 {info["room"]}，本次需要 {info["amount"]}。\n'
+            f'可以在 data/config.yaml 调高 token_pool，或先「扣除token」腾出额度。',
+        )
+        return
+    if not ok:
+        await reply.send(event, '❌ 操作失败，请稍后再试。')
+        return
+    await reply.send(event, text)
 
 
 @handler(
