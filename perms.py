@@ -85,6 +85,19 @@ def is_admin(event, settings):
     return bool(raw_ids(event) & admins)
 
 
+def admin_targets(appid, settings):
+    """所有管理员的 ID 列表（主人 + admin_ids），用于私聊通知。"""
+    targets = []
+    for item in owner_ids(appid):
+        if item and item not in targets:
+            targets.append(item)
+    for item in settings.get('admin_ids') or []:
+        ident = _clean(item)
+        if ident and ident not in targets:
+            targets.append(ident)
+    return targets
+
+
 def allow(event, settings):
     """返回 (是否允许, 拒绝原因)。白名单为空表示不限制。"""
     group_whitelist = {_clean(item) for item in settings.get('group_whitelist') or [] if _clean(item)}

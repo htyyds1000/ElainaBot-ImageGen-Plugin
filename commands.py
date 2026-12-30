@@ -89,11 +89,44 @@ def _get_semaphore(size):
     return _semaphore
 
 
-async def _refund(aliases, cost, appid, name):
+async def _refund(aliases, cost, appid, name, pool):
     try:
-        await tokens.refund(aliases, cost, note='生图失败退还', appid=appid, name=name)
+        await tokens.refund(aliases, cost, note='生图失败退还', appid=appid, name=name, pool=pool)
     except Exception as error:
         ctx.log.exception(f'退还 token 失败: {error}')
+
+
+async def _notify_pool_low(event, settings):
+    """接口余额快用完时提醒管理员（同一余额只提醒一次）。"""
+    try:
+        info = await tokens.take_pool_alert(
+            settings['token_pool'], settings['cost_per_image'], settings['pool_alert_images']
+        )
+    except Exception as error:
+        ctx.log.warning(f'接口余额告警检查失败: {error}')
+        return
+    if not info:
+        return
+    text = (
+        f'⚠️ 生图接口额度不足：还剩 {info["balance"]}（约能再出 {info["images_left"]} 张），'
+        f'提醒阈值 {info["threshold_images"]} 张。\n'
+        f'到上游充值后，把 data/config.yaml 里的 token_pool 改成最新余额即可。'
+    )
+    ctx.log.warning(
+        f'生图接口额度不足: 余额 {info["balance"]} token, 约 {info["images_left"]} 张'
+    )
+    if perms.is_admin(event, settings):
+        await reply.send(event, text)
+        return
+    for target in perms.admin_targets(_clean(event.appid), settings):
+        try:
+            ok, _, _ = await event.send_to_user(target, text)
+        except Exception as error:
+            ctx.log.debug(f'私聊管理员 {target} 失败: {error}')
+            continue
+        if ok:
+            return
+    ctx.log.warning('接口余额不足提醒未能送达任何管理员，请在面板日志查看')
 
 
 async def _upload_b64(event, b64_text):
@@ -136,12 +169,15 @@ async def draw_help(event, match):
     markdown = reply.use_markdown(getattr(event, 'appid', ''))
     info = await tokens.balance(perms.identity_aliases(event))
     allowed, reason = perms.allow(event, settings)
-    pool = await tokens.pool_status(settings['token_pool'])
+    pool = await tokens.pool_status(settings['token_pool'], settings['cost_per_image'])
     lines = [_usage(settings, markdown), f'💰 你的 token 余额：**{info["balance"]}**']
     if pool['unlimited']:
-        lines.append('🏦 token 池：不限制')
+        lines.append('🏦 生图接口余额：不限制')
     else:
-        lines.append(f'🏦 token 池还剩 **{pool["balance"]}** 可发放（设定值 {pool["limit"]}）')
+        lines.append(
+            f'🏦 生图接口余额 **{pool["balance"]}**，约还能出 **{pool["images_left"]}** 张'
+            f'（设定值 {pool["limit"]}）'
+        )
     if not allowed:
         text = '当前群未加入生图白名单' if reason == 'group' else '你不在生图用户白名单内'
         lines.append(f'🚫 {text}，暂时无法生图')
@@ -189,8 +225,22 @@ async def draw(event, match):
         await reply.send(event, f'⏳ 生成太快了，请 {left} 秒后再试。')
         return
 
-    ok, balance, _, _ = await tokens.reserve(aliases, cost, appid=appid, name=name)
+    pool_setting = settings['token_pool']
+    ok, balance, _, info = await tokens.reserve(
+        aliases, cost, appid=appid, name=name, pool=pool_setting
+    )
     if not ok:
+        if info.get('reason') == 'pool_exhausted':
+            detail = ''
+            if perms.is_admin(event, settings):
+                detail = (
+                    f'\n接口余额｜池子剩 {info["balance"]}，本次需要 {info["amount"]}'
+                    f'（还差 {info["short"]}），设定值 {info["limit"]}。'
+                    f'\n到上游充值后改 data/config.yaml 里的 token_pool 即可。'
+                )
+            await reply.send(event, f'🪫 生图接口额度不足，暂时无法出图，请联系管理员。{detail}')
+            await _notify_pool_low(event, settings)
+            return
         await reply.send(
             event,
             f'💸 token 不足：本次需要 {cost}，当前余额 {balance}。\n'
@@ -220,14 +270,14 @@ async def draw(event, match):
     except api.ImageError as error:
         error_message = error.message
     except asyncio.CancelledError:
-        await _refund(aliases, cost, appid, name)
+        await _refund(aliases, cost, appid, name, pool_setting)
         raise
     except Exception as error:
         ctx.log.exception(f'生图异常: {error}')
         error_message = '生图过程出现异常'
 
     if not image_url:
-        await _refund(aliases, cost, appid, name)
+        await _refund(aliases, cost, appid, name, pool_setting)
         await reply.send(event, f'❌ 生图失败：{error_message}\n已退还 {cost} token，当前余额 {balance + cost}。')
         return
 
@@ -252,6 +302,8 @@ async def draw(event, match):
         )
     except Exception as error:
         ctx.log.warning(f'写入生图记录失败: {error}')
+
+    await _notify_pool_low(event, settings)
 
 
 # ==================== token 查询 ====================
@@ -337,9 +389,10 @@ async def manage_tokens(event, match):
     if not ok and info.get('reason') == 'pool_exceeded':
         await reply.send(
             event,
-            f'❌ 发放失败：token 池只剩 {info["balance"]}，本次需要 {info["amount"]}'
-            f'（还差 {info["short"]}）。\n'
-            f'把 data/config.yaml 里的 token_pool 改大即可（改这个数字就等于直接重设池子余额）。',
+            f'❌ 发放失败：用户余额合计 {info["allocated"]} + 本次 {info["amount"]} '
+            f'会超过生图接口余额 {info["balance"]}（超出 {info["short"]}）。\n'
+            f'已经发出去的 token 还没花掉，接口余额不够再发这么多；'
+            f'上游充值后把 data/config.yaml 里的 token_pool 改成最新余额即可。',
         )
         return
     if not ok:

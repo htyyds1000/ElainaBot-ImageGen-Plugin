@@ -118,6 +118,7 @@ def write_plugin_config(root, api_base, **overrides):
         'timeout': 5,
         'cost_per_image': 20,
         'token_pool': 5000,
+        'pool_alert_images': 0,
         'require_space': True,
         'group_whitelist': [],
         'user_whitelist': [],
@@ -163,55 +164,84 @@ async def check(root, api_base):
     replies = await send(plugins, sender, group_event('m4', '发放token  <@!U2> 100', user='ADMIN1', mentions=mention))
     assert replies and '发放 100 token' in replies[0], replies
 
-    # 4b. token 池：token_pool 就是池子余额，发一次扣一次
-    # 先把两个账户清零，方便核对池子扣减
+    # 4b. 生图接口余额（token_pool）：每成功一张扣 cost_per_image，失败不扣
     await send(plugins, sender, group_event('m4a1', '设置token U1 0', user='OWNER1'))
     await send(plugins, sender, group_event('m4a2', '设置token U2 0', user='OWNER1'))
-    write_plugin_config(root, api_base, token_pool=250)  # 改配置 = 把池子余额设为 250
+    write_plugin_config(root, api_base, token_pool=250, pool_alert_images=0)
     replies = await send(plugins, sender, group_event('m4b', '发放token U1 100', user='OWNER1'))
     assert '发放 100 token' in joined(replies), replies
     replies = await send(plugins, sender, group_event('m4c', '发放token U2 100', user='OWNER1'))
     assert '发放 100 token' in joined(replies), replies
     help_text = joined(await send(plugins, sender, group_event('m4d', '画帮助', user='U2')))
-    assert 'token 池还剩 **50** 可发放（设定值 250）' in help_text, help_text
-    # 池子余额不够就失败，提示里带还差多少
+    assert '生图接口余额 **250**，约还能出 **12** 张' in help_text, help_text
+    # 发放只是内部记账不扣接口余额，但「用户余额合计 + 本次」不能超过接口余额
     replies = await send(plugins, sender, group_event('m4e', '发放token U1 100', user='OWNER1'))
     text = joined(replies)
-    assert '发放失败' in text and 'token 池只剩 50' in text and '还差 50' in text, replies
+    assert '发放失败' in text, replies
+    assert '用户余额合计 200 + 本次 100' in text and '超出 50' in text, replies
     replies = await send(plugins, sender, direct_event('m4f', '我的token', user='U1'))
-    assert '余额：**100**' in replies[0], replies  # 失败不改变余额
-    # 设置余额（调高）同样从池子里扣
-    replies = await send(plugins, sender, group_event('m4g', '设置token U1 300', user='OWNER1'))
-    assert '发放失败' in joined(replies), replies
-    # 刚好用完
-    replies = await send(plugins, sender, group_event('m4h', '发放token U2 50', user='OWNER1'))
-    assert '发放 50 token' in joined(replies), replies
-    # 用户花掉 token、管理员扣除，都不会让池子回血
-    replies = await send(plugins, sender, group_event('m4i', '画 一只猫', user='U1'))
+    assert '余额：**100**' in replies[0], replies
+    # 成功出图扣接口余额
+    SERVER_STATE['mode'] = 'ok'
+    replies = await send(plugins, sender, group_event('m4g', '画 一只猫', user='U1'))
     assert '![img #1024px #1024px](https://img.example.com/cat.png)' in joined(replies), replies
-    replies = await send(plugins, sender, direct_event('m4i2', '我的token', user='U1'))
+    help_text = joined(await send(plugins, sender, group_event('m4h', '画帮助', user='U1')))
+    assert '生图接口余额 **230**' in help_text, help_text
+    replies = await send(plugins, sender, direct_event('m4i', '我的token', user='U1'))
     assert '余额：**80**' in replies[0], replies
-    replies = await send(plugins, sender, group_event('m4j', '发放token U2 1', user='OWNER1'))
-    assert '发放失败' in joined(replies), f'用户消费后池子不应回血: {replies}'
-    await send(plugins, sender, group_event('m4k', '扣除token U2 50', user='OWNER1'))
-    replies = await send(plugins, sender, group_event('m4l', '发放token U2 1', user='OWNER1'))
-    assert '发放失败' in joined(replies), f'扣除后池子也不应回血: {replies}'
-    # 关键：把配置改回 1000，等于直接重设池子余额，就能再发 1000
-    write_plugin_config(root, api_base, token_pool=1000)
-    replies = await send(plugins, sender, group_event('m4m', '发放token U2 1000', user='OWNER1'))
-    assert '发放 1000 token' in joined(replies), replies
-    replies = await send(plugins, sender, group_event('m4n', '发放token U2 1', user='OWNER1'))
-    assert '发放失败' in joined(replies), replies
-    # token_pool = 0 表示不限制
-    write_plugin_config(root, api_base, token_pool=0)
-    replies = await send(plugins, sender, group_event('m4o', '发放token U2 100', user='OWNER1'))
-    assert '发放 100 token' in joined(replies), replies
-    help_text = joined(await send(plugins, sender, group_event('m4p', '画帮助', user='U2')))
-    assert 'token 池：不限制' in help_text, help_text
+    # 接口报错 → 用户 token 和接口余额都退回
+    SERVER_STATE['mode'] = 'error'
+    await send(plugins, sender, group_event('m4j', '画 一只狗', user='U1'))
+    help_text = joined(await send(plugins, sender, group_event('m4k', '画帮助', user='U1')))
+    assert '生图接口余额 **230**' in help_text, help_text
+    replies = await send(plugins, sender, direct_event('m4l', '我的token', user='U1'))
+    assert '余额：**80**' in replies[0], replies
+    # 接口余额耗尽 → 拒绝出图（用户余额还够）
+    write_plugin_config(root, api_base, token_pool=20, pool_alert_images=0)
+    SERVER_STATE['mode'] = 'ok'
+    replies = await send(plugins, sender, group_event('m4m', '画 一只猫', user='U1'))
+    assert '![img #1024px #1024px]' in joined(replies), replies
+    calls_before = SERVER_STATE['calls']
+    replies = await send(plugins, sender, group_event('m4n', '画 一只猫', user='U1'))
+    text = joined(replies)
+    assert '生图接口额度不足' in text, replies
+    assert SERVER_STATE['calls'] == calls_before, '接口余额不足时不应该调用接口'
+    replies = await send(plugins, sender, direct_event('m4o', '我的token', user='U1'))
+    assert '余额：**60**' in replies[0], replies
+    # 上游充值后把 token_pool 改成新余额 → 又能出图
+    write_plugin_config(root, api_base, token_pool=1000, pool_alert_images=0)
+    replies = await send(plugins, sender, group_event('m4p', '画 一只猫', user='U1'))
+    assert '![img #1024px #1024px]' in joined(replies), replies
+    # token_pool=0 表示不限制
+    write_plugin_config(root, api_base, token_pool=0, pool_alert_images=0)
+    help_text = joined(await send(plugins, sender, group_event('m4q', '画帮助', user='U1')))
+    assert '生图接口余额：不限制' in help_text, help_text
+    replies = await send(plugins, sender, group_event('m4r', '画 一只猫', user='U1'))
+    assert '![img #1024px #1024px]' in joined(replies), replies
+
+    # 4c. 接口余额不足时提醒管理员（触发者本人是管理员 → 当前会话提示），同一余额只提醒一次
+    await send(plugins, sender, group_event('m4s1', '设置token U1 0', user='OWNER1'))
+    await send(plugins, sender, group_event('m4s2', '设置token U2 0', user='OWNER1'))
+    write_plugin_config(root, api_base, token_pool=100, pool_alert_images=5)
+    await send(plugins, sender, group_event('m4s3', '设置token OWNER1 100', user='OWNER1'))
+    replies = await send(plugins, sender, group_event('m4s4', '画 一只猫', user='OWNER1'))
+    text = joined(replies)
+    assert '生图接口额度不足' in text and '约能再出 4 张' in text, replies
+    replies = await send(plugins, sender, group_event('m4s5', '画 一只猫', user='OWNER1'))
+    assert '生图接口额度不足' not in joined(replies), f'同一余额只提醒一次: {replies}'
+    # 充值/改配置后能重新提醒
+    write_plugin_config(root, api_base, token_pool=200, pool_alert_images=5)
+    replies = await send(plugins, sender, group_event('m4s6', '画 一只猫', user='OWNER1'))
+    assert '生图接口额度不足' not in joined(replies), replies  # 180 → 9 张，超过阈值
+    write_plugin_config(root, api_base, token_pool=100, pool_alert_images=5)
+    replies = await send(plugins, sender, group_event('m4s7', '画 一只猫', user='OWNER1'))
+    assert '生图接口额度不足' in joined(replies), replies
     # 恢复默认配置与余额
     write_plugin_config(root, api_base)
-    await send(plugins, sender, group_event('m4q', '设置token U1 100', user='OWNER1'))
-    await send(plugins, sender, group_event('m4r', '设置token U2 0', user='OWNER1'))
+    await send(plugins, sender, group_event('m4t1', '设置token U1 100', user='OWNER1'))
+    await send(plugins, sender, group_event('m4t2', '设置token U2 0', user='OWNER1'))
+    await send(plugins, sender, group_event('m4t3', '设置token OWNER1 0', user='OWNER1'))
+    SERVER_STATE['mode'] = 'ok'
 
     # 5. 生图成功：先回「正在出图」，再用 Markdown 图片发结果
     SERVER_STATE['mode'] = 'ok'
@@ -385,12 +415,13 @@ async def check(root, api_base):
     # 21b. token 池用量查询
     import plugins.image_gen.tokens as tokens_module
 
-    status = await tokens_module.pool_status(1000)
+    status = await tokens_module.pool_status(1000, 20)
     assert status['unlimited'] is False and status['limit'] == 1000, status
     assert 0 <= status['balance'] <= 1000, status
+    assert status['images_left'] == status['balance'] // 20, status
     assert 'granted_total' in status and 'balance_total' in status, status
-    unlimited = await tokens_module.pool_status(0)
-    assert unlimited['unlimited'] is True and unlimited['balance'] == 0, unlimited
+    unlimited = await tokens_module.pool_status(0, 20)
+    assert unlimited['unlimited'] is True and unlimited['images_left'] == 0, unlimited
 
     # 22. 面板：两个页面都注册、HTML 可读，生图记录接口能查到数据
     from core.plugin.web_pages import get_page_html, get_pages

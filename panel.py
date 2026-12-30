@@ -52,7 +52,7 @@ def cleanup_page():
 async def list_accounts(request):
     settings = config.current()
     accounts = await tokens.list_accounts(limit=500)
-    pool = await tokens.pool_status(settings['token_pool'])
+    pool = await tokens.pool_status(settings['token_pool'], settings['cost_per_image'])
     return web.json_response(
         {
             'success': True,
@@ -60,6 +60,7 @@ async def list_accounts(request):
             'cost_per_image': settings['cost_per_image'],
             'token_pool': pool['limit'],
             'pool_balance': pool['balance'],
+            'pool_images_left': pool['images_left'],
             'pool_unlimited': pool['unlimited'],
             'pool_granted_total': pool['granted_total'],
             'balance_total': pool['balance_total'],
@@ -102,8 +103,9 @@ async def change_tokens(request):
         )
     if not ok and info.get('reason') == 'pool_exceeded':
         return _error(
-            f'token 池只剩 {info["balance"]}，本次需要 {info["amount"]}（还差 {info["short"]}）。'
-            f'把 data/config.yaml 里的 token_pool 改大即可，改这个数字就等于重设池子余额。'
+            f'用户余额合计 {info["allocated"]} + 本次 {info["amount"]} 会超过生图接口余额 '
+            f'{info["balance"]}（超出 {info["short"]}）。上游充值后把 data/config.yaml 里的 '
+            f'token_pool 改成最新余额即可。'
         )
     return web.json_response({'success': True, 'balance': balance, 'account': record})
 
